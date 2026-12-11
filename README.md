@@ -1,10 +1,10 @@
-# ApiBase
+# IdentityApi
 
-[![CI](https://github.com/Francisco1240/ApiBase/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Francisco1240/ApiBase/actions/workflows/ci.yml)
+[![CI](https://github.com/Francisco1240/IdentityApi/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Francisco1240/IdentityApi/actions/workflows/ci.yml)
 
-A reusable starting point for ASP.NET Core APIs using Clean Architecture, CQRS, and explicit domain validation. Country and Person provide small, complete CRUD examples that can be adapted to a new domain.
+IdentityApi is derived from ApiBase v1.4.0 and uses Clean Architecture, CQRS, and explicit domain validation. Country and Person remain as complete CRUD examples. ASP.NET Core Identity and OpenIddict are planned but are not implemented yet.
 
-ApiBase is the GitHub repository name. The solution retains its internal name, `TestApp` (`TestApp.sln`); existing project names, namespaces, container names, and database names remain unchanged. Run the commands below using those internal names.
+The repository is https://github.com/Francisco1240/IdentityApi and the solution is `IdentityApi.sln`. All seven project names, namespaces, architecture, dependencies, and existing migrations are retained. Local Compose resources, database credentials, User Secrets, logging, and telemetry use an independent IdentityApi identity.
 
 This repository is a development baseline, not a production deployment configuration.
 
@@ -38,7 +38,7 @@ Mediator.Abstractions and Mediator.SourceGenerator are pinned to 3.0.2 in Applic
 ## Solution structure
 
 ```text
-TestApp.sln
+IdentityApi.sln
 Domain/                 Entities, domain errors, repository contracts, Result types
 Application/            Commands, queries, handlers, and response DTOs
 Persistence/            DbContext, EF configurations, repositories, and migrations
@@ -54,7 +54,7 @@ docker-compose.yml      Local API and PostgreSQL services
 ## Requirements
 
 - Docker Engine with Docker Compose v2, or Docker Desktop using Linux containers
-- Available local ports 8080 (API) and 5432 (PostgreSQL)
+- Available local ports 8081 (API) and 5433 (PostgreSQL)
 - .NET SDK 10.0.404 or a newer patch in the 10.0.4xx feature band, as specified in global.json
 - Visual Studio 2026 with support for that SDK feature band, or an editor with the .NET CLI
 
@@ -77,8 +77,8 @@ cp .env.example .env
 Edit the new local file:
 
 ```dotenv
-POSTGRES_DB=TestAppDb
-POSTGRES_USER=testapp
+POSTGRES_DB=IdentityApiDb
+POSTGRES_USER=identityapi
 POSTGRES_PASSWORD='<YOUR_STRONG_LOCAL_PASSWORD>'
 ```
 
@@ -94,7 +94,7 @@ The official PostgreSQL image creates `POSTGRES_USER` as an administrative super
 
 Never commit `.env`, credentials, private keys, or real connection strings. `.env.example` is intentionally available to Git. Avoid sharing resolved Compose configuration or container environment output because it can contain secrets.
 
-For running WebApi directly on the host, configure `ConnectionStrings:Database` with User Secrets using `Host=127.0.0.1;Port=5432;Database=TestAppDb;Username=<USER>;Password=<PASSWORD>`. The application does not load `.env` by itself. Projects derived from this repository should use a distinct `UserSecretsId` to avoid sharing the same local secret store.
+For running WebApi directly on the host, configure `ConnectionStrings:Database` with User Secrets using `Host=127.0.0.1;Port=5433;Database=IdentityApiDb;Username=identityapi;Password=<PASSWORD>`. The application does not load `.env` by itself. WebApi has a dedicated `IdentityApi-<GUID>` UserSecretsId. Configure new credentials in that store; do not copy or modify the ApiBase secret store. Create an independent local password for IdentityApi. Changing the ID does not migrate existing secrets.
 
 ## Run with Docker Compose
 
@@ -106,13 +106,13 @@ docker compose ps
 docker compose logs api
 ```
 
-The API waits for PostgreSQL's `pg_isready` healthcheck. Compose starts the API in Development, where EF Core migrations run automatically before the API begins serving requests. With a fresh volume, the PostgreSQL 18 image initializes `TestAppDb` and the API applies its PostgreSQL `InitialCreate` migration.
+The API waits for PostgreSQL's `pg_isready` healthcheck. Compose starts the API in Development, where EF Core migrations run automatically before the API begins serving requests. With a fresh volume, the PostgreSQL 18 image initializes `IdentityApiDb` and the API applies its PostgreSQL `InitialCreate` migration.
 
-Open [Swagger UI](http://localhost:8080/swagger/index.html). Swagger is enabled only in Development.
+Open [Swagger UI](http://localhost:8081/swagger/index.html). Swagger is enabled only in Development.
 
-Published API and PostgreSQL ports bind to `127.0.0.1` only. The API runs as the non-root user provided by the official .NET image (`APP_UID`). PostgreSQL 18 stores data in `PGDATA=/var/lib/postgresql/18/docker`; the named volume mounts `/var/lib/postgresql`, as required by the official image's versioned data layout.
+Published API and PostgreSQL ports bind to `127.0.0.1` only: `8081:8080` for the API and `5433:5432` for PostgreSQL. Container-to-container traffic continues to use `db:5432`, while host tools use `127.0.0.1:5433`. The API runs as the non-root user provided by the official .NET image (`APP_UID`). PostgreSQL 18 stores data in `PGDATA=/var/lib/postgresql/18/docker`; the named volume mounts `/var/lib/postgresql`, as required by the official image's versioned data layout.
 
-Compose uses `ASPNETCORE_HTTP_PORTS=8080` and explicitly sets `Development__DisableHttpsRedirection=true` for its HTTP-only local environment. HTTPS redirection remains enabled by default and cannot be disabled through this option outside Development. Visual Studio's HTTPS profiles remain unchanged. A production reverse proxy such as Nginx must terminate TLS and forward the original scheme through trusted forwarded headers; configure this for your deployment before exposing the API.
+Compose uses `ASPNETCORE_HTTP_PORTS=8080` and explicitly sets `Development__DisableHttpsRedirection=true` for its HTTP-only local environment. HTTPS redirection remains enabled by default and cannot be disabled through this option outside Development. Direct HTTP execution uses port 8081; the HTTPS profile uses 7199 and 8081. IIS Express uses HTTP 46429 and HTTPS 44310. Direct execution and Compose are alternative ways to run IdentityApi because both publish HTTP on 8081. The Visual Studio Container profile retains internal HTTP 8080 / HTTPS 8081 with dynamically published host ports; use Compose for the stable local HTTP URL. A production reverse proxy such as Nginx must terminate TLS and forward the original scheme through trusted forwarded headers; configure this for your deployment before exposing the API.
 
 Stop and remove the containers while retaining database data:
 
@@ -164,9 +164,9 @@ Validation failures return 400 with specific error codes. Missing entities or a 
 ## Build and test
 
 ```sh
-dotnet restore TestApp.sln
-dotnet build TestApp.sln
-dotnet test --solution TestApp.sln --filter-not-trait "Category=PostgreSql"
+dotnet restore IdentityApi.sln
+dotnet build IdentityApi.sln
+dotnet test --solution IdentityApi.sln --filter-not-trait "Category=PostgreSql"
 ```
 
 Unit tests run without Docker, PostgreSQL, or local secrets. Domain tests cover creation, normalization, validation, and state preservation during updates. Application tests cover deletion success, missing entities, related-person conflicts, cancellation-token forwarding, and propagation of persistence exceptions.
@@ -180,9 +180,9 @@ All three projects explicitly reference `Microsoft.Testing.Platform`, `Microsoft
 To match the full CI validation locally, Docker must be available (the command includes PostgreSQL tests):
 
 ```sh
-dotnet restore TestApp.sln
-dotnet build TestApp.sln --configuration Release --no-restore
-dotnet test --solution TestApp.sln --configuration Release --no-build
+dotnet restore IdentityApi.sln
+dotnet build IdentityApi.sln --configuration Release --no-restore
+dotnet test --solution IdentityApi.sln --configuration Release --no-build
 ```
 
 The suite contains 31 Domain cases, 18 Application cases, 18 in-memory WebApi cases, and 9 real PostgreSQL cases (76 total). All 73 previous tests are retained; the Docker-free subset now contains 67 tests. The in-memory WebApi cases exercise real HTTP routing and middleware with repository and Unit of Work doubles. They use Production to skip startup migrations, supply dummy configuration, and remove the DbContext service; no PostgreSQL or secrets are required. Each host owns a CaptureSink and logger, so concurrent hosts do not share the static Serilog logger. These tests do not validate the database provider or network deployment. Use a current Visual Studio 2026 Test Explorer with MTP support for IDE execution. MTP uses its own filtering and reporting options; do not assume VSTest-specific arguments are interchangeable.
@@ -197,31 +197,31 @@ dotnet ef migrations add DescribeModelChange --project Persistence --startup-pro
 
 Review generated migrations before deploying; do not use automatic startup migrations in production.
 
-To connect with DBeaver or pgAdmin, use host `127.0.0.1`, port `5432`, and the database/user/password from your local `.env`. Never share the resolved Compose configuration or credentials.
+To connect with DBeaver or pgAdmin, use host `127.0.0.1`, port `5433`, and the database/user/password from your local `.env`. Never share the resolved Compose configuration or credentials.
 
 ## PostgreSQL persistence
 
-The named volume `postgres_data` is mounted at `/var/lib/postgresql`, the correct persistent mount point for the official PostgreSQL 18 image. Compose prefixes its actual name with the project name. Data survives container recreation and ordinary `docker compose down`.
+The named volume `postgres_data` is mounted at `/var/lib/postgresql`, the correct persistent mount point for the official PostgreSQL 18 image. The explicit Compose project name `identityapi` produces the volume `identityapi_postgres_data` and network `identityapi_default`, with generated container names such as `identityapi-api-1` and `identityapi-db-1`. The services remain `api` and `db`; no fixed container_name or globally named volume is used. The API image built by Compose is also scoped to this project. Data survives container recreation and ordinary `docker compose down`.
 
 **Destructive operation:** `docker compose down -v` deletes the Compose-managed volume and its database data. Use it only when intentionally resetting disposable development data. A volume is not a backup.
 
-Changing the Compose project name can select a different volume. Changing the password in `.env` does not update the password in an already initialized PostgreSQL volume; keep the database role and API configuration synchronized.
+The Compose file declares `name: identityapi`. An explicit `-p` or `COMPOSE_PROJECT_NAME` overrides it; do not reuse the ApiBase project name. A fresh IdentityApi volume initializes its own database and does not rename, reuse, or delete ApiBase data. Changing the Compose project name can select a different volume. Changing the password in `.env` does not update the password in an already initialized PostgreSQL volume; keep the database role and API configuration synchronized.
 
 ## Security and production limitations
 
 - Endpoints are currently unauthenticated. `UseAuthorization()` alone does not protect them. Add authentication and authorization policies before exposing sensitive functionality.
-- Compose is for local development, publishes PostgreSQL on `127.0.0.1:5432`, runs Development, and serves the API over HTTP on `127.0.0.1:8080`. Other local processes can still access these ports.
+- Compose is for local development, publishes PostgreSQL on `127.0.0.1:5433`, runs Development, and serves the API over HTTP on `127.0.0.1:8081`. Other local processes can still access these ports.
 - Use managed secrets, appropriate network restrictions, and trusted TLS certificates in production.
 - Automatic migrations run only in Development, but deploying the current Compose file unchanged keeps that environment enabled. Production should apply reviewed migrations through an explicit deployment step. Migration failures prevent startup and are outside the HTTP exception handler.
 - Unexpected request exceptions return generic 500 ProblemDetails with a traceId. Internal logs retain full exceptions, which may contain sensitive messages or source paths. Restrict access and retention, and never commit logs. There is no automatic secret redaction.
 - PostgreSQL prevents deleting referenced countries. A concurrent person creation between the application check and deletion can still cause a database exception and a 500 response. Concurrency handling requires additional work.
 - Review dependency security advisories and image updates before deployment. The API uses the official image's non-root user; this does not replace application authentication or database permissions.
 
-Mediator is distributed under the [MIT license](https://github.com/martinothamar/Mediator/blob/v3.0.2/LICENSE). Preserve its copyright and license notices when redistributing it. ApiBase's MIT license covers this repository's own code; dependencies retain their respective licenses.
+Mediator is distributed under the [MIT license](https://github.com/martinothamar/Mediator/blob/v3.0.2/LICENSE). Preserve its copyright and license notices when redistributing it. IdentityApi retains the MIT license and original ApiBase copyright notice in LICENSE; dependencies retain their respective licenses.
 
 ## Structured logging
 
-Only WebApi references Serilog directly (Serilog 4.4.2 and Serilog.AspNetCore 10.0.0). ILogger<T> remains the application-facing logging API. Serilog reads the Serilog section in appsettings.json, environment-specific settings, and environment variables such as Serilog__MinimumLevel__Default=Warning. Compact JSON console output provides one event per line for Docker stdout collection. No file sink or external service is configured.
+Both bootstrap and host logs use the structured property `Application=IdentityApi`. Only WebApi references Serilog directly (Serilog 4.4.2 and Serilog.AspNetCore 10.0.0). ILogger<T> remains the application-facing logging API. Serilog reads the Serilog section in appsettings.json, environment-specific settings, and environment variables such as Serilog__MinimumLevel__Default=Warning. Compact JSON console output provides one event per line for Docker stdout collection. No file sink or external service is configured.
 
 A local bootstrap logger captures startup failures before DI is available. The host owns its final logger; both are disposed at shutdown. They are independent, not chained, and do not replace the static Log.Logger, so concurrent WebApplicationFactory hosts remain isolated. HostAbortedException is rethrown for EF Core design-time tooling instead of being logged as an application failure. Startup failures return a nonzero exit code.
 
@@ -245,7 +245,7 @@ The nine in-memory integration tests cover HTTP completion events, safe routes, 
 
 Testcontainers is used only by the PostgreSQL tests described below. OpenTelemetry collects traces and metrics as described below. Serilog remains the only logging provider; no OpenTelemetry log exporter or Serilog OTLP sink is registered.
 
-Serilog and Serilog.AspNetCore use the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0); see the [Serilog license](https://github.com/serilog/serilog/blob/dev/LICENSE) and [ASP.NET Core integration license](https://github.com/serilog/serilog-aspnetcore/blob/dev/LICENSE). Preserve applicable license and notice files when redistributing dependencies. This does not change ApiBase's MIT license.
+Serilog and Serilog.AspNetCore use the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0); see the [Serilog license](https://github.com/serilog/serilog/blob/dev/LICENSE) and [ASP.NET Core integration license](https://github.com/serilog/serilog-aspnetcore/blob/dev/LICENSE). Preserve applicable license and notice files when redistributing dependencies. IdentityApi retains the original MIT license and copyright notice.
 
 ## Health checks
 
@@ -263,8 +263,8 @@ Development migrations still run before the HTTP server starts: neither endpoint
 With the existing local Compose environment running, probe from the host:
 
 ```powershell
-Invoke-WebRequest http://localhost:8080/health/live
-Invoke-WebRequest http://localhost:8080/health/ready
+Invoke-WebRequest http://localhost:8081/health/live
+Invoke-WebRequest http://localhost:8081/health/ready
 ```
 
 Compose retains pg_isready and service_healthy for PostgreSQL. The API has no container-level healthcheck; Compose reporting its process as running does not guarantee HTTP readiness. These endpoints do not automatically restart containers or remove traffic; that requires deployment-level probe configuration. No curl package or additional probe executable is installed in the API image.
@@ -279,7 +279,7 @@ Seven in-memory tests verify native liveness responses, independence from the da
 
 WebApi.IntegrationTests references Testcontainers.PostgreSql 4.17.0 ([MIT license](https://www.nuget.org/packages/Testcontainers.PostgreSql/4.17.0)) and uses the explicit postgres:18.7 image. The existing xUnit v3 and MTP versions are unchanged. No Testcontainers xUnit adapter, Respawn, new production dependency, or Compose environment is required.
 
-The PostgreSql collection owns one temporary container with an automatically assigned host port, a unique database name, and a randomly generated password. It does not read .env or User Secrets, use fixed development ports, mount development data, or accept an externally supplied database connection. Only the connection returned by that container is used for migrations and cleanup. The test host is also checked to ensure it resolved exactly that connection before tests can issue requests. Never change these tests to accept a development connection.
+The PostgreSql collection owns one temporary container with an automatically assigned host port, a unique `identityapi_tests_<GUID>` database name, the `identityapi_tests` user, and a randomly generated password. Test ports remain dynamic and do not reserve the development PostgreSQL port 5433. It does not read .env or User Secrets, use fixed development ports, mount development data, or accept an externally supplied database connection. Only the connection returned by that container is used for migrations and cleanup. The test host is also checked to ensure it resolved exactly that connection before tests can issue requests. Never change these tests to accept a development connection.
 
 The fixture starts PostgreSQL before building its WebApplicationFactory. It applies the existing migrations with MigrateAsync against the owned database, never EnsureCreated. The host uses Production, so Program does not run startup migrations. Configuration is provided early through host settings and an in-memory provider; production repositories, Unit of Work, Mediator, EF Core, and health checks are retained. GSS encryption is disabled only in the test connection because this temporary environment does not configure Kerberos.
 
@@ -292,7 +292,7 @@ The eight new tests cover migrations/tables, eager country loading without track
 Run the 67 Docker-free tests:
 
 ```sh
-dotnet test --solution TestApp.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
+dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
 Discover the nine PostgreSQL tests without starting Docker:
@@ -317,13 +317,13 @@ WebApi references OpenTelemetry.Extensions.Hosting, OpenTelemetry.Instrumentatio
 
 ASP.NET Core requests and outgoing HttpClient calls are instrumented automatically. PostgreSQL tracing subscribes directly to Npgsql's existing ActivitySource named Npgsql; Npgsql.OpenTelemetry and EF Core instrumentation are not needed. Metrics subscribe to the native Microsoft.AspNetCore.Hosting, Microsoft.AspNetCore.Server.Kestrel, and System.Runtime meters. No runtime instrumentation package, metrics endpoint, external service, or additional container is required.
 
-The service name defaults to ApiBase and can be overridden with OTEL_SERVICE_NAME. The resource includes the application assembly version and deployment.environment.name from the hosting environment. Serilog's TraceId and SpanId come from the same Activity as the HTTP span; RequestId remains ASP.NET Core's local request identifier. Existing ProblemDetails responses and exception logging are unchanged. OpenTelemetry logging is deliberately not registered, and traces/metrics are not printed to the JSON log stream.
+The service name defaults to IdentityApi and can be overridden with OTEL_SERVICE_NAME. The resource includes the application assembly version and deployment.environment.name from the hosting environment. Serilog's TraceId and SpanId come from the same Activity as the HTTP span; RequestId remains ASP.NET Core's local request identifier. Existing ProblemDetails responses and exception logging are unchanged. OpenTelemetry logging is deliberately not registered, and traces/metrics are not printed to the JSON log stream.
 
 OTLP export is disabled by default with OpenTelemetry:OtlpEnabled=false. The API runs normally without an observability backend and does not create OTLP exporters in this mode. To opt in through environment variables, supply:
 
 ```text
 OpenTelemetry__OtlpEnabled=true
-OTEL_SERVICE_NAME=ApiBase
+OTEL_SERVICE_NAME=IdentityApi
 OTEL_EXPORTER_OTLP_ENDPOINT=https://your-telemetry-endpoint.example:4318
 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 OTEL_EXPORTER_OTLP_TIMEOUT=5000
@@ -337,4 +337,4 @@ Privacy: the safe-route policy in Serilog applies to request completion logs, no
 
 Two Docker-free tests capture SDK output in memory: one checks HTTP trace propagation and correlation with Serilog, and one collects native HTTP and runtime metrics using an explicit flush instead of sleeps. A PostgreSQL test reuses the existing isolated Testcontainers fixture to check the Npgsql parent/child relationship. Test factories explicitly disable OTLP, and assertions use unique trace IDs because activity listeners can observe concurrent hosts in the same process. These tests do not validate an OTLP receiver, outgoing network calls, or Kestrel-specific metrics (TestServer is used). No simulated server or OTLP receiver is included.
 
-OpenTelemetry uses the [Apache License 2.0](https://github.com/open-telemetry/opentelemetry-dotnet/blob/main/LICENSE.TXT). Preserve applicable license and notice files when redistributing dependencies; ApiBase remains MIT licensed.
+OpenTelemetry uses the [Apache License 2.0](https://github.com/open-telemetry/opentelemetry-dotnet/blob/main/LICENSE.TXT). Preserve applicable license and notice files when redistributing dependencies; IdentityApi retains the original MIT license and copyright notice.

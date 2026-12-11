@@ -8,7 +8,7 @@ namespace WebApi.Observability;
 public static class LoggingConfiguration
 {
     public static Serilog.Extensions.Hosting.ReloadableLogger CreateBootstrapLogger() => new LoggerConfiguration()
-        .Enrich.WithProperty("Application", "ApiBase")
+        .Enrich.WithProperty("Application", "IdentityApi")
         .WriteTo.Console(new CompactJsonFormatter())
         .CreateBootstrapLogger();
 
@@ -21,7 +21,7 @@ public static class LoggingConfiguration
             logger
                 .ReadFrom.Configuration(configuration)
                 .ReadFrom.Services(provider)
-                .Enrich.WithProperty("Application", "ApiBase")
+                .Enrich.WithProperty("Application", "IdentityApi")
                 .Enrich.FromLogContext()
                 .Enrich.WithProperty("Environment", environment.EnvironmentName);
         }, preserveStaticLogger: true);

@@ -27,8 +27,8 @@ public sealed class PostgreSqlFixture : IAsyncLifetime
     {
         // No Docker work during discovery. Nothing accepts an external database connection.
         _container = new PostgreSqlBuilder("postgres:18.7")
-            .WithDatabase($"apibase_tests_{Guid.NewGuid():N}")
-            .WithUsername("apibase_tests")
+            .WithDatabase($"identityapi_tests_{Guid.NewGuid():N}")
+            .WithUsername("identityapi_tests")
             .WithPassword(Convert.ToHexString(RandomNumberGenerator.GetBytes(24)))
             .Build();
         try

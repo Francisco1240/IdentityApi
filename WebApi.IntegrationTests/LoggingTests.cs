@@ -57,7 +57,7 @@ public class LoggingTests
         Assert.DoesNotContain("body-secret", json);
         Assert.DoesNotContain("header-secret", json);
         using var parsed = JsonDocument.Parse(Serialize([completion]));
-        Assert.Equal("ApiBase", parsed.RootElement.GetProperty("Application").GetString());
+        Assert.Equal("IdentityApi", parsed.RootElement.GetProperty("Application").GetString());
     }
 
     [Fact]

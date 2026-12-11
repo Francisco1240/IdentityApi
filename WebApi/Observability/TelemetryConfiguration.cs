@@ -16,7 +16,7 @@ public static class TelemetryConfiguration
 
         services.AddOpenTelemetry()
             .ConfigureResource(resource => resource
-                .AddService(configuration["OTEL_SERVICE_NAME"] ?? "ApiBase",
+                .AddService(configuration["OTEL_SERVICE_NAME"] ?? "IdentityApi",
                     serviceVersion: typeof(Program).Assembly.GetName().Version?.ToString())
                 .AddAttributes([new KeyValuePair<string, object>(
                     "deployment.environment.name", environment.EnvironmentName)]))

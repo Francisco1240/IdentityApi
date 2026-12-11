@@ -21,10 +21,10 @@ jobs:
           global-json-file: global.json
 
       - name: Restore
-        run: dotnet restore TestApp.sln
+        run: dotnet restore IdentityApi.sln
 
       - name: Build
-        run: dotnet build TestApp.sln --configuration Release --no-restore
+        run: dotnet build IdentityApi.sln --configuration Release --no-restore
 
       - name: Test with Microsoft Testing Platform
-        run: dotnet test --solution TestApp.sln --configuration Release --no-build
+        run: dotnet test --solution IdentityApi.sln --configuration Release --no-build
