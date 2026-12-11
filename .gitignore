@@ -1,0 +1,67 @@
+# Build outputs and published artifacts
+**/[Bb]in/
+**/[Oo]bj/
+**/[Pp]ublish/
+**/[Aa]rtifacts/
+*.nupkg
+*.snupkg
+
+# Visual Studio, Rider, and local editor settings
+.vs/
+.idea/
+.vscode/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.rsuser
+*.sln.iml
+*.dbmdl
+*.jfm
+
+# Test results and coverage
+**/TestResults/
+**/coverage/
+*.trx
+*.coverage
+*.coveragexml
+coverage.cobertura.xml
+coverage.opencover.xml
+
+# Local secrets and deployment credentials
+.env
+.env.*
+!.env.example
+secrets.json
+secrets.*.json
+secrets.*.yaml
+values.dev.yaml
+appsettings.Local.json
+appsettings.*.Local.json
+*.pfx
+*.p12
+*.key
+*.pubxml
+*.publishsettings
+
+# Local databases, backups, logs, and temporary files
+*.mdf
+*.ldf
+*.ndf
+*.db
+*.db-shm
+*.db-wal
+*.bak
+*.log
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+**/[Ll]ogs/
+**/[Tt]emp/
+
+# OS-generated files
+.DS_Store
+Thumbs.db
+Desktop.ini

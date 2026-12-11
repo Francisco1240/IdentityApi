@@ -1,0 +1,24 @@
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.15 AS base
+WORKDIR /app
+EXPOSE 8080
+
+FROM mcr.microsoft.com/dotnet/sdk:10.0.404 AS build
+ARG BUILD_CONFIGURATION=Release
+WORKDIR /src
+
+COPY ["global.json", "./"]
+COPY ["WebApi/WebApi.csproj", "WebApi/"]
+COPY ["Application/Application.csproj", "Application/"]
+COPY ["Persistence/Persistence.csproj", "Persistence/"]
+COPY ["Domain/Domain.csproj", "Domain/"]
+RUN dotnet restore "WebApi/WebApi.csproj"
+
+COPY . .
+WORKDIR "/src/WebApi"
+RUN dotnet publish "WebApi.csproj" -c $BUILD_CONFIGURATION -o /app/publish /p:UseAppHost=false --no-restore
+
+FROM base AS final
+WORKDIR /app
+COPY --from=build /app/publish .
+USER $APP_UID
+ENTRYPOINT ["dotnet", "WebApi.dll"]

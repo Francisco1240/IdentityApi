@@ -1,0 +1,6 @@
+# Normalize text files to LF across Windows, Linux, Docker, and CI.
+* text=auto eol=lf
+
+# Windows command scripts require CRLF in the working tree.
+*.bat text eol=crlf
+*.cmd text eol=crlf

@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Restore
+        run: dotnet restore TestApp.sln
+
+      - name: Build
+        run: dotnet build TestApp.sln --configuration Release --no-restore
+
+      - name: Test with Microsoft Testing Platform
+        run: dotnet test --solution TestApp.sln --configuration Release --no-build

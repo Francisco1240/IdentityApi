@@ -1,0 +1,75 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using OpenTelemetry;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Trace;
+
+namespace WebApi.IntegrationTests;
+
+public sealed class TelemetryTests
+{
+    [Fact]
+    public async Task HttpTrace_PreservesIncomingContextAndCorrelatesWithSerilog()
+    {
+        var capture = new CaptureActivities();
+        await using var original = new ApiFactory();
+        await using var factory = original.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+            services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(capture))));
+        using var client = factory.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
+        var traceId = ActivityTraceId.CreateRandom();
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/countries/{Guid.NewGuid()}");
+        request.Headers.Add("traceparent", $"00-{traceId}-0123456789abcdef-01");
+
+        using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        var span = Assert.Single(capture.Activities, a => a.TraceId == traceId && a.Kind == ActivityKind.Server);
+        Assert.Equal("GET", span.GetTagItem("http.request.method"));
+        Assert.Equal("api/countries/{id:guid}", span.GetTagItem("http.route"));
+        Assert.Equal("0123456789abcdef", span.ParentSpanId.ToString());
+        var completion = Assert.Single(original.Sink.Events, e => e.TraceId == traceId &&
+            e.Properties.ContainsKey("RequestMethod"));
+        Assert.Equal(span.SpanId, completion.SpanId);
+        Assert.Null(completion.Exception);
+    }
+
+    [Fact]
+    public async Task Metrics_CollectNativeHttpAndRuntimeMeasurementsWithoutOtlp()
+    {
+        var capture = new CaptureMetricNames();
+        await using var original = new ApiFactory();
+        await using var factory = original.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+            services.ConfigureOpenTelemetryMeterProvider(metrics => metrics.AddReader(
+                new BaseExportingMetricReader(capture)))));
+        using var client = factory.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
+
+        using var response = await client.GetAsync("/health/live", TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(factory.Services.GetRequiredService<MeterProvider>().ForceFlush(5000));
+        Assert.Contains("http.server.request.duration", capture.Names);
+        Assert.Contains("dotnet.process.memory.working_set", capture.Names);
+    }
+
+    private sealed class CaptureMetricNames : BaseExporter<Metric>
+    {
+        public ConcurrentBag<string> Names { get; } = [];
+        public override ExportResult Export(in Batch<Metric> batch)
+        {
+            foreach (var metric in batch)
+                Names.Add(metric.Name);
+            return ExportResult.Success;
+        }
+    }
+}
+
+// Processors belong to their test host; assertions select a unique trace to exclude concurrent traffic.
+internal sealed class CaptureActivities : BaseProcessor<Activity>
+{
+    public ConcurrentBag<Activity> Activities { get; } = [];
+    public override void OnEnd(Activity activity) => Activities.Add(activity);
+}
