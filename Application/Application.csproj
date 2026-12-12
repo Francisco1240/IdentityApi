@@ -18,10 +18,4 @@
     <ProjectReference Include="..\Domain\Domain.csproj" />
   </ItemGroup>
 
-  <ItemGroup>
-    <Folder Include="Countries\Queries\" />
-    <Folder Include="Persons\Commands\CreatePerson\" />
-    <Folder Include="Persons\Queries\" />
-  </ItemGroup>
-
 </Project>

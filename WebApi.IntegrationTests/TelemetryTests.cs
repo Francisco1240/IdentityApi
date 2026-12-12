@@ -21,7 +21,7 @@ public sealed class TelemetryTests
             services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(capture))));
         using var client = factory.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
         var traceId = ActivityTraceId.CreateRandom();
-        using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/countries/{Guid.NewGuid()}");
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/test/infrastructure/{Guid.NewGuid()}");
         request.Headers.Add("traceparent", $"00-{traceId}-0123456789abcdef-01");
 
         using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
@@ -29,7 +29,7 @@ public sealed class TelemetryTests
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
         var span = Assert.Single(capture.Activities, a => a.TraceId == traceId && a.Kind == ActivityKind.Server);
         Assert.Equal("GET", span.GetTagItem("http.request.method"));
-        Assert.Equal("api/countries/{id:guid}", span.GetTagItem("http.route"));
+        Assert.Equal("test/infrastructure/{id:guid}", span.GetTagItem("http.route"));
         Assert.Equal("0123456789abcdef", span.ParentSpanId.ToString());
         var completion = Assert.Single(original.Sink.Events, e => e.TraceId == traceId &&
             e.Properties.ContainsKey("RequestMethod"));

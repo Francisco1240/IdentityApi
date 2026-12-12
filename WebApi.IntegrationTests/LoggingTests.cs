@@ -16,7 +16,7 @@ public class LoggingTests
     {
         await using var factory = new ApiFactory();
         using var client = factory.CreateHttpsClient();
-        using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/countries/{ApiFactory.FailureId}");
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/test/infrastructure/{ApiFactory.FailureId}");
         request.Headers.Accept.ParseAdd("text/plain");
         using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
@@ -27,13 +27,13 @@ public class LoggingTests
         Assert.DoesNotContain("synthetic-secret", body.RootElement.GetRawText());
     }
 
-    // Real HTTP routing and middleware run in memory; persistence is replaced at the host boundary.
+    // Real HTTP routing and middleware run in memory with a test-only controller.
     [Fact]
     public async Task Request_WritesOneStructuredCompletionWithoutPayloadOrQuery()
     {
         await using var factory = new ApiFactory();
         using var client = factory.CreateHttpsClient();
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/countries?token=query-secret")
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/test/infrastructure?token=query-secret")
         {
             Content = JsonContent.Create(new { name = "body-secret" })
         };
@@ -44,7 +44,7 @@ public class LoggingTests
 
         var completion = Assert.Single(Completions(factory));
         Assert.Equal("POST", Scalar(completion, "RequestMethod"));
-        Assert.Equal("api/countries", Scalar(completion, "RequestPath"));
+        Assert.Equal("test/infrastructure", Scalar(completion, "RequestPath"));
         Assert.Equal(201, Scalar(completion, "StatusCode"));
         Assert.IsType<double>(Scalar(completion, "Elapsed"));
         Assert.NotNull(Scalar(completion, "RequestId"));
@@ -65,7 +65,7 @@ public class LoggingTests
     {
         await using var factory = new ApiFactory();
         using var client = factory.CreateHttpsClient();
-        using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/countries/{ApiFactory.FailureId}");
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/test/infrastructure/{ApiFactory.FailureId}");
         const string traceId = "0123456789abcdef0123456789abcdef";
         request.Headers.Add("traceparent", $"00-{traceId}-0123456789abcdef-01");
         using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
@@ -85,7 +85,7 @@ public class LoggingTests
         var completion = Assert.Single(Completions(factory));
         Assert.Equal(500, Scalar(completion, "StatusCode"));
         Assert.Equal(LogEventLevel.Error, completion.Level);
-        Assert.Equal("api/countries/{id:guid}", Scalar(completion, "RequestPath"));
+        Assert.Equal("test/infrastructure/{id:guid}", Scalar(completion, "RequestPath"));
         Assert.Equal(Scalar(error, "RequestId"), Scalar(completion, "RequestId"));
         Assert.Equal(traceId, error.TraceId?.ToString());
         Assert.Equal(error.TraceId, completion.TraceId);
@@ -114,18 +114,13 @@ public class LoggingTests
     {
         await using var factory = new ApiFactory();
         using var client = factory.CreateHttpsClient();
-        using var invalid = await client.PostAsJsonAsync("/api/countries", new { name = " " }, TestContext.Current.CancellationToken);
+        using var invalid = await client.PostAsJsonAsync("/test/infrastructure", new { name = " " }, TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
-        using var missing = await client.GetAsync($"/api/countries/{Guid.NewGuid()}", TestContext.Current.CancellationToken);
+        using var missing = await client.GetAsync($"/test/infrastructure/{Guid.NewGuid()}", TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
-        using var created = await client.PostAsJsonAsync("/api/countries", new { name = "Chile" }, TestContext.Current.CancellationToken);
-        using var country = JsonDocument.Parse(await created.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
-        var id = country.RootElement.GetProperty("id").GetGuid();
-        using var person = await client.PostAsJsonAsync("/api/persons", new { name = "Francisco", lastName = "Bustos", countryId = id }, TestContext.Current.CancellationToken);
-        Assert.Equal(HttpStatusCode.Created, person.StatusCode);
-        using var conflict = await client.DeleteAsync($"/api/countries/{id}", TestContext.Current.CancellationToken);
+        using var conflict = await client.DeleteAsync($"/test/infrastructure/{Guid.NewGuid()}", TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
-        Assert.Equal(5, Completions(factory).Length);
+        Assert.Equal(3, Completions(factory).Length);
         Assert.All(Completions(factory), log => Assert.Equal(LogEventLevel.Information, log.Level));
         Assert.DoesNotContain(factory.Sink.Events, log => log.Exception is not null);
     }
@@ -139,14 +134,14 @@ public class LoggingTests
         using var firstClient = first.CreateHttpsClient();
         using var secondClient = second.CreateHttpsClient();
         var responses = await Task.WhenAll(
-            firstClient.GetAsync($"/api/countries/{Guid.NewGuid()}", TestContext.Current.CancellationToken),
-            secondClient.GetAsync($"/api/persons/{Guid.NewGuid()}", TestContext.Current.CancellationToken));
+            firstClient.GetAsync($"/test/infrastructure/{Guid.NewGuid()}", TestContext.Current.CancellationToken),
+            secondClient.PostAsJsonAsync("/test/infrastructure", new { name = "second-host" }, TestContext.Current.CancellationToken));
         foreach (var response in responses) response.Dispose();
         Assert.Same(staticLogger, Log.Logger);
-        Assert.Equal("api/countries/{id:guid}", Scalar(Assert.Single(Completions(first)), "RequestPath"));
-        Assert.Equal("api/persons/{id:guid}", Scalar(Assert.Single(Completions(second)), "RequestPath"));
+        Assert.Equal("test/infrastructure/{id:guid}", Scalar(Assert.Single(Completions(first)), "RequestPath"));
+        Assert.Equal("test/infrastructure", Scalar(Assert.Single(Completions(second)), "RequestPath"));
         await first.DisposeAsync();
-        using var afterDisposal = await secondClient.GetAsync($"/api/persons/{Guid.NewGuid()}", TestContext.Current.CancellationToken);
+        using var afterDisposal = await secondClient.GetAsync($"/test/infrastructure/{Guid.NewGuid()}", TestContext.Current.CancellationToken);
         Assert.Equal(2, Completions(second).Length);
         Assert.Same(staticLogger, Log.Logger);
     }
@@ -156,9 +151,9 @@ public class LoggingTests
     {
         await using var factory = new ApiFactory("Warning");
         using var client = factory.CreateHttpsClient();
-        using var missing = await client.GetAsync($"/api/countries/{Guid.NewGuid()}", TestContext.Current.CancellationToken);
+        using var missing = await client.GetAsync($"/test/infrastructure/{Guid.NewGuid()}", TestContext.Current.CancellationToken);
         Assert.Empty(Completions(factory));
-        using var failure = await client.GetAsync($"/api/countries/{ApiFactory.FailureId}", TestContext.Current.CancellationToken);
+        using var failure = await client.GetAsync($"/test/infrastructure/{ApiFactory.FailureId}", TestContext.Current.CancellationToken);
         Assert.Equal(LogEventLevel.Error, Assert.Single(Completions(factory)).Level);
     }
 
@@ -168,12 +163,12 @@ public class LoggingTests
         await using var factory = new ApiFactory();
         using var client = factory.CreateHttpsClient();
         var logger = factory.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Example.OrderService");
-        var personId = Guid.NewGuid();
+        var itemId = Guid.NewGuid();
         var orderId = Guid.NewGuid();
-        logger.LogInformation("Person {PersonId} assigned to order {OrderId}", personId, orderId);
-        var log = Assert.Single(factory.Sink.Events, entry => entry.Properties.ContainsKey("PersonId"));
-        Assert.Equal("Person {PersonId} assigned to order {OrderId}", log.MessageTemplate.Text);
-        Assert.Equal(personId, Scalar(log, "PersonId"));
+        logger.LogInformation("Item {ItemId} assigned to order {OrderId}", itemId, orderId);
+        var log = Assert.Single(factory.Sink.Events, entry => entry.Properties.ContainsKey("ItemId"));
+        Assert.Equal("Item {ItemId} assigned to order {OrderId}", log.MessageTemplate.Text);
+        Assert.Equal(itemId, Scalar(log, "ItemId"));
         Assert.Equal(orderId, Scalar(log, "OrderId"));
         Assert.Equal("Example.OrderService", Scalar(log, "SourceContext"));
     }

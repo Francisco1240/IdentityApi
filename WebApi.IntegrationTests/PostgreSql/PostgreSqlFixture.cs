@@ -66,14 +66,6 @@ public sealed class PostgreSqlFixture : IAsyncLifetime
             .UseNpgsql(_connectionString).Options);
     }
 
-    public async Task ResetAsync()
-    {
-        await using var context = CreateContext();
-        // Both tables are listed explicitly; migration history is retained.
-        await context.Database.ExecuteSqlRawAsync("TRUNCATE TABLE \"Person\", \"Country\"",
-            TestContext.Current.CancellationToken);
-    }
-
     public Task PauseDatabaseAsync(CancellationToken token) => _container!.PauseAsync(token);
     public Task UnpauseDatabaseAsync(CancellationToken token) => _container!.UnpauseAsync(token);
 

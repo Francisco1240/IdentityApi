@@ -7,16 +7,16 @@ namespace WebApi.IntegrationTests.PostgreSql;
 public sealed class TelemetryTests(PostgreSqlFixture fixture)
 {
     [Fact]
-    public async Task CountryQuery_EmitsPostgreSqlChildOfHttpTrace()
+    public async Task DatabaseQuery_EmitsPostgreSqlChildOfHttpTrace()
     {
         using var client = fixture.CreateClient();
         var traceId = ActivityTraceId.CreateRandom();
-        using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/countries/{Guid.NewGuid()}");
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/test/infrastructure/database");
         request.Headers.Add("traceparent", $"00-{traceId}-0123456789abcdef-01");
 
         using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
 
-        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var server = Assert.Single(fixture.Traces.Activities,
             a => a.TraceId == traceId && a.Kind == ActivityKind.Server);
         Assert.Contains(fixture.Traces.Activities, a => a.TraceId == traceId &&

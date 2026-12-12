@@ -1,5 +1,3 @@
-﻿
-using Domain.Repositories;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.EntityFrameworkCore;
@@ -31,17 +29,6 @@ namespace Persistence
                         throw new NotSupportedException($"DbProvider '{provider}' no soportado.");
                 }
             });
-
-            // Unit of Work
-            services.AddScoped<IUnitOfWork, UnitOfWork>();
-
-            // Register concrete repositories in this assembly by convention using Scrutor.
-            services.Scan(s => s
-                .FromAssemblies(typeof(ApplicationDbContext).Assembly)
-                .AddClasses(c => c.InNamespaces("Persistence.Repositories"), publicOnly: false)
-                .AsImplementedInterfaces()
-                .WithScopedLifetime()
-            );
 
             return services;
         }
