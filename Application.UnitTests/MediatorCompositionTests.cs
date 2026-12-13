@@ -1,15 +1,18 @@
 using Mediator;
 using Microsoft.Extensions.DependencyInjection;
+using Application.Abstractions.Identity;
+using Application.Users.RegisterUser;
 
 namespace Application.UnitTests;
 
 public sealed class MediatorCompositionTests
 {
     [Fact]
-    public void Registration_ResolvesScopedSenderWithoutSampleHandlers()
+    public async Task Registration_ResolvesScopedSenderAndDispatchesRegisterUser()
     {
         var services = new ServiceCollection();
         services.AddApplication();
+        services.AddScoped<IUserRegistrationService, RegistrationStub>();
         using var provider = services.BuildServiceProvider(new ServiceProviderOptions
         {
             ValidateScopes = true,
@@ -20,6 +23,10 @@ public sealed class MediatorCompositionTests
         var sender = first.ServiceProvider.GetRequiredService<ISender>();
         Assert.Same(sender, first.ServiceProvider.GetRequiredService<ISender>());
         Assert.NotSame(sender, second.ServiceProvider.GetRequiredService<ISender>());
+        var result = await sender.Send(new RegisterUserCommand("user@example.test", "synthetic pass phrase"), TestContext.Current.CancellationToken);
+        var registration = (RegistrationStub)first.ServiceProvider.GetRequiredService<IUserRegistrationService>();
+        Assert.Same(registration.Result, result);
+        Assert.Equal(1, registration.Calls);
         Assert.Throws<InvalidOperationException>(() => provider.GetRequiredService<ISender>());
     }
 }

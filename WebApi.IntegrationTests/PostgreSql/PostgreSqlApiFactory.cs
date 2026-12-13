@@ -4,12 +4,14 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using OpenTelemetry.Trace;
+using Serilog.Core;
 
 namespace WebApi.IntegrationTests.PostgreSql;
 
 internal sealed class PostgreSqlApiFactory(string connectionString) : WebApplicationFactory<Program>
 {
     public CaptureActivities Traces { get; } = new();
+    public CaptureSink Logs { get; } = new();
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -18,6 +20,7 @@ internal sealed class PostgreSqlApiFactory(string connectionString) : WebApplica
         builder.UseSetting("OpenTelemetry:OtlpEnabled", "false");
         builder.ConfigureTestServices(services =>
         {
+            services.AddSingleton<ILogEventSink>(Logs);
             services.AddControllers().AddApplicationPart(typeof(InfrastructureController).Assembly);
             services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(Traces));
         });

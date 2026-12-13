@@ -6,27 +6,39 @@ IdentityApi derives from ApiBase v1.4.0. The Country/Person sample domain and it
 
 ## Architecture
 
-The solution is `IdentityApi.sln`. All seven projects and their dependency directions are retained:
+The solution is `IdentityApi.sln`. All seven projects are retained; Persistence now references Application to implement its registration contract:
 
 ```text
 Domain                  -> no project dependencies
 Application             -> Domain
-Persistence             -> Domain
+Persistence             -> Application, Domain
 WebApi                  -> Application, Persistence
 Domain.UnitTests        -> Domain
 Application.UnitTests   -> Application
 WebApi.IntegrationTests -> WebApi
 ```
 
-Domain retains Result, Error, ErrorType and validation results. Application retains CQRS contracts and Mediator 3.0.2, with scoped mediator registration and internal generated types. There are currently no business commands or handlers. No placeholder handlers or diagnostic controllers have been added to production.
+Domain retains Result, Error, ErrorType and validation results. Application retains CQRS contracts and Mediator 3.0.2, with scoped mediator registration and internal generated types. RegisterUserCommand and its handler provide the first application use case. No placeholder handlers or diagnostic controllers have been added to production.
 
-Persistence owns ApplicationUser and ApplicationRole, both with Guid identifiers generated on construction. ApplicationDbContext inherits IdentityDbContext<ApplicationUser, ApplicationRole, Guid>, calls the base model configuration first, and retains assembly configuration scanning. AddPersistence registers AddIdentityCore, AddRoles and AddEntityFrameworkStores with the policies described below. Microsoft.AspNetCore.Identity.EntityFrameworkCore 10.0.16 is referenced directly only by Persistence. Domain and Application remain independent of Identity types; all project references are unchanged.
+Persistence owns ApplicationUser and ApplicationRole, both with Guid identifiers generated on construction. ApplicationDbContext inherits IdentityDbContext<ApplicationUser, ApplicationRole, Guid>, calls the base model configuration first, and retains assembly configuration scanning. AddPersistence registers AddIdentityCore, AddRoles and AddEntityFrameworkStores with the policies described below. Microsoft.AspNetCore.Identity.EntityFrameworkCore 10.0.16 is referenced directly only by Persistence. Domain and Application remain independent of Identity, EF Core and Npgsql types. Persistence implements the Application-owned contract through its new inward project reference.
 
 Passwords must contain 15 to 128 Unicode scalar values (code points, not UTF-16 units or grapheme clusters). A single length validator replaces the default validator, with no digit, case, symbol or distinct-character requirements. Spaces (including all-space input) and Unicode are accepted without trimming, normalization or truncation. Identity retains its native PasswordHasher and hash verification. No custom lockout or authorization policy is configured. There are no seeded accounts, extra profile fields, token providers, SignInManager registration, cookies, JWT or Identity endpoints. The sample repositories, IRepository, IUnitOfWork, UnitOfWork and Scrutor scanning remain removed. Future identity operations should introduce only the application contracts they actually need, without exposing framework managers or IdentityResult to the inner layers.
 
 WebApi retains controller infrastructure, ApiController error mapping, ProblemDetails, exception handling, Swagger, Serilog, OpenTelemetry and health checks. There are no business HTTP endpoints. Swagger is available in Development, with no sample CRUD operations.
 
-RequireUniqueEmail is enabled. Identity validates Email and checks its normalized value; PostgreSQL enforces uniqueness through EmailIndex after the new migration is applied. AllowedUserNameCharacters is empty to disable the default ASCII whitelist, which otherwise rejects valid email characters such as apostrophes and international characters. The native user validator still rejects blank usernames and validates email; this does not enforce UserName = Email or verify mailbox ownership. No registration use case or endpoint is introduced.
+RequireUniqueEmail is enabled. Identity validates Email and checks its normalized value; PostgreSQL enforces uniqueness through EmailIndex after the new migration is applied. AllowedUserNameCharacters is empty to disable the default ASCII whitelist, which otherwise rejects valid email characters such as apostrophes and international characters. The native user validator still rejects blank usernames and validates email; this does not enforce UserName = Email or verify mailbox ownership. The RegisterUser use case sets UserName = Email; no HTTP endpoint is introduced.
+
+## RegisterUser application use case
+
+Application defines IUserRegistrationService, RegisterUserCommand, RegisterUserCommandHandler, RegisterUserResponse and RegistrationErrors. The scoped Persistence implementation calls UserManager.CreateAsync with Email and UserName set to the same trimmed email. The response contains only UserId. It does not confirm email, assign roles, authenticate, issue tokens or expose an endpoint. The password is passed unchanged; Identity retains responsibility for email validity, password policy, normalization and hashing.
+
+The handler validates required inputs and the email storage limit of 256 UTF-16 units. It preserves whitespace inside passwords, including all-space passwords allowed by the configured policy. It returns the adapter result unchanged, preserving ValidationResult error collections. RegisterUserCommand is a class with a safe ToString; Password is excluded from System.Text.Json serialization and debugger property expansion. Neither handler nor adapter logs inputs or Identity descriptions. Do not log commands using arbitrary reflection/destructuring, which can still access their properties.
+
+The adapter maps recognized Identity error codes to fixed Application-owned messages, deduplicates equivalent validation errors, and returns Conflict for existing accounts. Precedence is unknown failure, validation errors, then conflict; ValidationResult never mixes conflict and validation types. An empty or unrecognized failed IdentityResult becomes Registration.Failed (Failure). PostgreSQL unique violations are translated only for EmailIndex and UserNameIndex, and the rejected entity is detached so a later save cannot retry it. Other infrastructure exceptions propagate to the existing global error handler. No generic repository, unit of work, separate mapper interface or additional package is introduced.
+
+Cancellation is checked before registration starts. UserManager.CreateAsync has no cancellation-token overload, so an already-started write is not claimed to be cancellable and a completed write is not reported as cancelled. No extra SaveChanges or transaction is added.
+
+This is an internal use case. Before exposing it publicly, define the account-enumeration response policy and update ApiController.HandleFailure: its current fallback maps Failure to HTTP 400, whereas Registration.Failed must become a generic server error. Public email confirmation and authentication remain separate work. No HTTP behavior is changed in this increment.
 
 ## Toolchain
 
@@ -140,21 +152,26 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 32 cases:
+The Docker-free suite has 53 cases:
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
 | Domain.UnitTests | 3 | Result contracts, defensive validation copies, Error equality |
-| Application.UnitTests | 1 | Real AddApplication registration and scoped ISender resolution without sample handlers |
+| Application.UnitTests | 7 | Scoped ISender dispatch, handler input validation, result preservation, cancellation and password-safe command formatting/serialization |
 | HTTP logging | 9 | Safe route templates, payload/query exclusion, generic errors and fallback, 4xx mapping, correlation, host isolation, levels, properties and scopes |
 | Health checks | 7 | Liveness independence, readiness and native 503 responses, logging levels and correlation |
 | HTTP telemetry | 2 | Incoming context propagation, Serilog correlation, native HTTP/runtime metrics |
 | Identity composition/model | 2 | Scoped managers/stores/context, Guid keys, unique email index and snapshot consistency without a database connection |
 | Identity policies | 8 | ASCII/Unicode length boundaries, spaces, native hashing, unique-email option and unrestricted username character set |
+| Registration adapter | 15 | Safe error translation, multiple errors and precedence, duplicate insert cleanup, unrelated exception propagation, response shape and cancellation |
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
-Sixteen PostgreSQL tests are under `Category=PostgreSql` (48 total). A deterministic concurrent-registration test synchronizes two UserManager instances after their native validators complete, verifies that EmailIndex rejects one insert, and checks that exactly one valid account persists in the isolated test database. Six policy cases cover duplicate normalized email via UserManager, uniqueness enforced on a direct store write, two email-based username character cases, missing email and overlong passwords. Existing account fixtures now supply email; the duplicate-username test uses a distinct email to keep testing the original behavior. The four existing cases cover migration history/sample-table removal, upgrade from InitialCreate, readiness recovery and a database telemetry span. Five new cases cover upgrade from RemoveSampleDomain, persisted users and password hashes, invalid-password rejection without persistence, normalized duplicate-user rejection, and role assignment/removal. They use the real Identity managers and PostgreSQL stores. The previous 33-test Identity baseline passed on 2026-12-13, including its nine PostgreSQL cases. For this policy change, all 48 tests passed on 2026-12-13: 32 Docker-free and 16 PostgreSQL cases, including the newly added concurrency case. The first full run exposed stale tracked membership during role-test cleanup; cleanup now uses the scope that removed the membership, and the complete suite passed on rerun.
+**All 73 tests passed in Release** on 2026-12-13, with 53 Docker-free cases and 20 PostgreSQL cases using Testcontainers. No tests failed or were skipped.
+
+The 20 tests under `Category=PostgreSql` include the 16 existing cases covering migrations, readiness recovery, telemetry, Identity stores, roles, password policies and email uniqueness. Four cases exercise RegisterUser through Mediator and the real PostgreSQL stores. They verify international email registration and duplicate detection, invalid email rejection, short password rejection and concurrent registration.
+
+The concurrency test verifies that exactly one account persists and the other command returns a conflict. The losing context detaches the rejected user, keeps an unrelated role tracked and successfully saves a change to that role. The registration tests also check captured Serilog events for the supplied passwords and stored password hashes.
 
 The fixture owns one `postgres:18.7` container, a dynamic port, an `identityapi_tests_<GUID>` database and random credentials. It never reads development secrets or accepts an external connection. It applies migrations with MigrateAsync and disposes its resources with Ryuk enabled. The upgrade test restores the latest schema in finally; no sample-table TRUNCATE remains. The outage test pauses only its own disposable database and resumes it in finally. These tests run sequentially within their collection.
 

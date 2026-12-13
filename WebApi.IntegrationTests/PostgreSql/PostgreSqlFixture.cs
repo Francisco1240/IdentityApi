@@ -17,6 +17,7 @@ public sealed class PostgreSqlFixture : IAsyncLifetime
 
     public IServiceProvider Services => _factory!.Services;
     internal CaptureActivities Traces => _factory!.Traces;
+    internal CaptureSink Logs => _factory!.Logs;
     public HttpClient CreateClient() => _factory!.CreateClient(new WebApplicationFactoryClientOptions
     {
         BaseAddress = new Uri("https://localhost"),

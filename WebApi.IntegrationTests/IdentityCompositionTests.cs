@@ -4,6 +4,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Persistence;
 using Persistence.Identity;
+using Application.Abstractions.Identity;
 
 namespace WebApi.IntegrationTests;
 
@@ -37,6 +38,9 @@ public sealed class IdentityCompositionTests
         Assert.NotNull(first.ServiceProvider.GetRequiredService<IRoleStore<ApplicationRole>>());
         Assert.NotSame(first.ServiceProvider.GetRequiredService<ApplicationDbContext>(),
             second.ServiceProvider.GetRequiredService<ApplicationDbContext>());
+        var registration = first.ServiceProvider.GetRequiredService<IUserRegistrationService>();
+        Assert.Same(registration, first.ServiceProvider.GetRequiredService<IUserRegistrationService>());
+        Assert.NotSame(registration, second.ServiceProvider.GetRequiredService<IUserRegistrationService>());
     }
 
     [Fact]
