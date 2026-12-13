@@ -26,8 +26,8 @@ WebApi retains controller infrastructure, ApiController error mapping, ProblemDe
 
 ## Toolchain
 
-- .NET 10; SDK 10.0.404 with patch roll-forward within the selected feature band (`global.json`).
-- EF Core tooling 10.0.15, Npgsql EF provider 10.0.4, PostgreSQL 18.
+- .NET / ASP.NET Core runtime 10.0.16; SDK 10.0.405 with patch roll-forward within the selected feature band (`global.json`).
+- EF Core tooling 10.0.16, Npgsql EF provider 10.0.4, PostgreSQL 18.
 - Mediator.Abstractions and private Mediator.SourceGenerator 3.0.2.
 - Serilog 4.4.2, Serilog.AspNetCore 10.0.0, OpenTelemetry 1.21.0.
 - xUnit v3 (`xunit.v3.mtp-v2` 4.0.3), Microsoft Testing Platform 2.5.3.
@@ -137,7 +137,7 @@ The Docker-free suite has 22 cases:
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with dummy configuration, no DbContext, a health-check double and OTLP disabled.
 
-Four additional PostgreSQL tests remain under `Category=PostgreSql` (26 total): fresh migration history/table removal, upgrade from InitialCreate, readiness recovery, and an Npgsql child span from a read-only SELECT 1 through a test-only endpoint. All 26 tests passed during local validation on 2026-12-12. The Docker-free command alone does not execute these four tests.
+Four additional PostgreSQL tests remain under `Category=PostgreSql` (26 total): fresh migration history/table removal, upgrade from InitialCreate, readiness recovery, and an Npgsql child span from a read-only SELECT 1 through a test-only endpoint. All 26 tests passed during local validation on 2026-12-12. The Docker-free command alone does not execute these four tests. After the .NET / EF Core 10.0.16 update, restore, Release build, all 26 tests (including PostgreSQL), and the direct/transitive NuGet vulnerability check passed. Validation used the globally installed SDK 10.0.405; the rebuilt IdentityApi image also passed Swagger and health checks with runtime 10.0.16.
 
 The fixture owns one `postgres:18.7` container, a dynamic port, an `identityapi_tests_<GUID>` database and random credentials. It never reads development secrets or accepts an external connection. It applies migrations with MigrateAsync and disposes its resources with Ryuk enabled. The upgrade test restores the latest schema in finally; no sample-table TRUNCATE remains. The outage test pauses only its own disposable database and resumes it in finally. These tests run sequentially within their collection.
 
