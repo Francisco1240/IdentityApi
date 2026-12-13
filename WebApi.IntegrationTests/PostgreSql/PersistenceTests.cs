@@ -18,6 +18,7 @@ public sealed class PersistenceTests(PostgreSqlFixture fixture)
         Assert.Contains("20261127051136_InitialCreate", applied);
         Assert.Contains(applied, name => name.EndsWith("_RemoveSampleDomain"));
         Assert.Contains(applied, name => name.EndsWith("_AddAspNetCoreIdentity"));
+        Assert.Contains(applied, name => name.EndsWith("_RequireUniqueEmail"));
         Assert.Empty(await db.Database.GetPendingMigrationsAsync(TestContext.Current.CancellationToken));
         var count = await db.Database.SqlQueryRaw<int>(
             "SELECT count(*)::int AS \"Value\" FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('Country', 'Person')")

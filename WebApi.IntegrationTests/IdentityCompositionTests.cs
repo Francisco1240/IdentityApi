@@ -55,5 +55,61 @@ public sealed class IdentityCompositionTests
         Assert.NotEqual(Guid.Empty, new ApplicationUser().Id);
         Assert.NotEqual(Guid.Empty, new ApplicationRole().Id);
         Assert.False(db.Database.HasPendingModelChanges());
+        var emailIndex = Assert.Single(db.Model.FindEntityType(typeof(ApplicationUser))!.GetIndexes(),
+            index => index.Properties.Count == 1 && index.Properties[0].Name == "NormalizedEmail");
+        Assert.True(emailIndex.IsUnique);
+    }
+
+    [Theory]
+    [InlineData(14, false, "PasswordTooShort")]
+    [InlineData(15, true, null)]
+    [InlineData(128, true, null)]
+    [InlineData(129, false, "PasswordTooLong")]
+    public async Task PasswordPolicy_EnforcesUnicodeLengthBoundaries(int length, bool valid, string? code)
+    {
+        using var provider = CreateProvider();
+        using var scope = provider.CreateScope();
+        var manager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        // A supplementary-plane character uses two UTF-16 units but counts as one character.
+        foreach (var character in new[] { "a", "\U0001F680" })
+        {
+            var password = string.Concat(Enumerable.Repeat(character, length));
+            var validator = Assert.Single(manager.PasswordValidators);
+            var result = await validator.ValidateAsync(manager, new ApplicationUser(), password);
+            Assert.Equal(valid, result.Succeeded);
+            if (!valid) Assert.Equal(code, Assert.Single(result.Errors).Code);
+        }
+    }
+
+    [Theory]
+    [InlineData("               ")]
+    [InlineData("a long pass phrase with spaces")]
+    [InlineData("contraseña larga 日本語 con espacios")]
+    public async Task PasswordPolicy_AllowsSpacesAndUnicodeWithoutComposition(string password)
+    {
+        using var provider = CreateProvider();
+        using var scope = provider.CreateScope();
+        var manager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = new ApplicationUser();
+        Assert.True((await Assert.Single(manager.PasswordValidators).ValidateAsync(manager, user, password)).Succeeded);
+        Assert.IsType<PasswordHasher<ApplicationUser>>(manager.PasswordHasher);
+        var hash = manager.PasswordHasher.HashPassword(user, password);
+        Assert.Equal(PasswordVerificationResult.Success, manager.PasswordHasher.VerifyHashedPassword(user, hash, password));
+        Assert.Equal(PasswordVerificationResult.Failed, manager.PasswordHasher.VerifyHashedPassword(user, hash, password + "x"));
+    }
+
+    [Fact]
+    public void UserPolicy_RequiresUniqueEmailWithoutUsernameWhitelist()
+    {
+        using var provider = CreateProvider();
+        using var scope = provider.CreateScope();
+        var manager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        Assert.True(manager.Options.User.RequireUniqueEmail);
+        Assert.Empty(manager.Options.User.AllowedUserNameCharacters);
+        Assert.False(manager.Options.Password.RequireDigit);
+        Assert.False(manager.Options.Password.RequireLowercase);
+        Assert.False(manager.Options.Password.RequireUppercase);
+        Assert.False(manager.Options.Password.RequireNonAlphanumeric);
+        Assert.Equal(0, manager.Options.Password.RequiredUniqueChars);
     }
 }
