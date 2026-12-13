@@ -38,7 +38,7 @@ The adapter maps recognized Identity error codes to fixed Application-owned mess
 
 Cancellation is checked before registration starts. UserManager.CreateAsync has no cancellation-token overload, so an already-started write is not claimed to be cancellable and a completed write is not reported as cancelled. No extra SaveChanges or transaction is added.
 
-This is an internal use case. Before exposing it publicly, define the account-enumeration response policy and update ApiController.HandleFailure: its current fallback maps Failure to HTTP 400, whereas Registration.Failed must become a generic server error. Public email confirmation and authentication remain separate work. No HTTP behavior is changed in this increment.
+This is an internal use case. ApiController.HandleFailure maps Registration.Failed to a generic HTTP 500 response. Before exposing registration publicly, define the account-enumeration response policy. Email confirmation and authentication remain separate work.
 
 ## Toolchain
 
@@ -152,13 +152,14 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 53 cases:
+The Docker-free suite has 62 cases:
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
 | Domain.UnitTests | 3 | Result contracts, defensive validation copies, Error equality |
 | Application.UnitTests | 7 | Scoped ISender dispatch, handler input validation, result preservation, cancellation and password-safe command formatting/serialization |
 | HTTP logging | 9 | Safe route templates, payload/query exclusion, generic errors and fallback, 4xx mapping, correlation, host isolation, levels, properties and scopes |
+| HTTP error mapping | 9 | Five client error mappings, multiple validation errors, sanitized server failures, trace correlation and log checks |
 | Health checks | 7 | Liveness independence, readiness and native 503 responses, logging levels and correlation |
 | HTTP telemetry | 2 | Incoming context propagation, Serilog correlation, native HTTP/runtime metrics |
 | Identity composition/model | 2 | Scoped managers/stores/context, Guid keys, unique email index and snapshot consistency without a database connection |
@@ -167,7 +168,7 @@ The Docker-free suite has 53 cases:
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
-**All 73 tests passed in Release** on 2026-12-13, with 53 Docker-free cases and 20 PostgreSQL cases using Testcontainers. No tests failed or were skipped.
+**All 82 tests passed in Release** on 2026-12-13, including 62 Docker-free cases and 20 PostgreSQL cases using Testcontainers. No tests failed or were skipped.
 
 The 20 tests under `Category=PostgreSql` include the 16 existing cases covering migrations, readiness recovery, telemetry, Identity stores, roles, password policies and email uniqueness. Four cases exercise RegisterUser through Mediator and the real PostgreSQL stores. They verify international email registration and duplicate detection, invalid email rejection, short password rejection and concurrent registration.
 
@@ -187,7 +188,11 @@ CI retains restore, Release build and the full suite on pushes and pull requests
 
 Serilog remains the only log provider. Both bootstrap and host loggers use `Application=IdentityApi`; each host owns its logger without replacing the global static logger. Configuration controls levels and compact JSON console output. Startup failures produce a nonzero exit code.
 
-HTTP completion events record method, route template, status, elapsed time and RequestId. Concrete route values and query strings are excluded; unmatched paths use `[unmatched]`. Successful health probes log at Debug; failures at Error. ILogger scopes and structured properties remain supported. Unexpected exceptions are logged internally and returned as generic 500 ProblemDetails. Expected Results map through ApiController to appropriate HTTP errors.
+HTTP completion events record method, route template, status, elapsed time and RequestId. Concrete route values and query strings are excluded; unmatched paths use `[unmatched]`. Successful health probes log at Debug; failures at Error. ILogger scopes and structured properties remain supported. Unexpected exceptions are logged internally and returned as generic 500 ProblemDetails.
+
+ApiController.HandleFailure maps Validation to 400, Unauthorized to 401, Forbidden to 403, NotFound to 404 and Conflict to 409. These responses expose the error code and message, so use only client-safe values. Validation results preserve all errors in order.
+
+Failure and any unmapped error type return HTTP 500 with the same generic title and detail as GlobalExceptionHandler and a traceId for correlation. The response omits internal error codes, messages and error collections. The request logs a completion at Error level without raising an exception.
 
 RequestId is the local HttpContext.TraceIdentifier; TraceId and SpanId come from Activity. The built-in ProblemDetails writer uses Activity.Id for traceId; the JSON fallback uses HttpContext.TraceIdentifier. Internal exception messages are not automatically redacted.
 

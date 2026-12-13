@@ -1,3 +1,4 @@
+using Domain.Shared;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -11,6 +12,92 @@ namespace WebApi.IntegrationTests;
 
 public class LoggingTests
 {
+    [Theory]
+    [InlineData(ErrorType.Validation, 400, "Validation Error")]
+    [InlineData(ErrorType.Unauthorized, 401, "Unauthorized")]
+    [InlineData(ErrorType.Forbidden, 403, "Forbidden")]
+    [InlineData(ErrorType.NotFound, 404, "Not Found")]
+    [InlineData(ErrorType.Conflict, 409, "Conflict")]
+    public async Task ClientErrors_PreserveProblemDetails(ErrorType type, int status, string title)
+    {
+        await using var factory = new ApiFactory();
+        using var client = factory.CreateHttpsClient();
+        using var response = await client.GetAsync($"/test/infrastructure/errors/{type}", TestContext.Current.CancellationToken);
+
+        Assert.Equal(status, (int)response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var problem = body.RootElement;
+        Assert.Equal(status, problem.GetProperty("status").GetInt32());
+        Assert.Equal(title, problem.GetProperty("title").GetString());
+        Assert.Equal("Public.Code", problem.GetProperty("type").GetString());
+        Assert.Equal("Public message.", problem.GetProperty("detail").GetString());
+        Assert.Equal(JsonValueKind.Null, problem.GetProperty("errors").ValueKind);
+        Assert.Equal(LogEventLevel.Information, Assert.Single(Completions(factory)).Level);
+    }
+
+    [Fact]
+    public async Task ValidationResult_PreservesBothErrorsInOrder()
+    {
+        await using var factory = new ApiFactory();
+        using var client = factory.CreateHttpsClient();
+        using var response = await client.GetAsync("/test/infrastructure/validation-errors", TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var problem = body.RootElement;
+        Assert.Equal("ValidationError", problem.GetProperty("type").GetString());
+        var errors = problem.GetProperty("errors");
+        Assert.Equal(2, errors.GetArrayLength());
+        Assert.Equal("Registration.EmailRequired", errors[0].GetProperty("code").GetString());
+        Assert.Equal("Email is required.", errors[0].GetProperty("message").GetString());
+        Assert.Equal("Registration.PasswordRequired", errors[1].GetProperty("code").GetString());
+        Assert.Equal("Password is required.", errors[1].GetProperty("message").GetString());
+    }
+
+    [Theory]
+    [InlineData("errors/Failure")]
+    [InlineData("errors/None")] // Unmapped type. Error rejects undefined enum values.
+    [InlineData("registration-failure")]
+    public async Task ServerFailures_ReturnOnlyGenericDetailsAndCorrelateWithoutExceptions(string path)
+    {
+        await using var factory = new ApiFactory();
+        using var client = factory.CreateHttpsClient();
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/test/infrastructure/{path}");
+        const string traceId = "0123456789abcdef0123456789abcdef";
+        request.Headers.Add("traceparent", $"00-{traceId}-0123456789abcdef-01");
+        using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        var json = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        using var body = JsonDocument.Parse(json);
+        var problem = body.RootElement;
+        Assert.Equal(500, problem.GetProperty("status").GetInt32());
+        Assert.Equal("Internal Server Error", problem.GetProperty("title").GetString());
+        Assert.Equal("An unexpected error occurred.", problem.GetProperty("detail").GetString());
+        Assert.False(problem.TryGetProperty("errors", out _));
+
+        var completion = Assert.Single(Completions(factory));
+        Assert.Equal(LogEventLevel.Error, completion.Level);
+        Assert.Equal(500, Scalar(completion, "StatusCode"));
+        Assert.Equal(traceId, completion.TraceId?.ToString());
+        Assert.Equal($"00-{traceId}-{completion.SpanId}-01", problem.GetProperty("traceId").GetString());
+        Assert.DoesNotContain(factory.Sink.Events, log => log.Exception is not null);
+
+        var logs = Serialize(factory.Sink.Events);
+        string[] internalDetails =
+        [
+            "Internal.DatabaseFailure", "synthetic-secret", "/private/customer",
+            "Registration.Failed", "Registration could not be completed."
+        ];
+        foreach (var marker in internalDetails)
+        {
+            Assert.DoesNotContain(marker, json);
+            Assert.DoesNotContain(marker, logs);
+        }
+    }
+
     [Fact]
     public async Task UnsupportedAccept_PreservesSafeProblemDetailsFallback()
     {

@@ -5,6 +5,9 @@ namespace WebApi.ExceptionHandling
 {
     public sealed class GlobalExceptionHandler : IExceptionHandler
     {
+        internal const string ServerErrorTitle = "Internal Server Error";
+        internal const string ServerErrorDetail = "An unexpected error occurred.";
+
         private readonly ILogger<GlobalExceptionHandler> _logger;
         private readonly IProblemDetailsService _problemDetailsService;
 
@@ -29,9 +32,9 @@ namespace WebApi.ExceptionHandling
 
             var problemDetails = new ProblemDetails
             {
-                Title = "Internal Server Error",
+                Title = ServerErrorTitle,
                 Status = StatusCodes.Status500InternalServerError,
-                Detail = "An unexpected error occurred."
+                Detail = ServerErrorDetail
             };
             problemDetails.Extensions["traceId"] = httpContext.TraceIdentifier;
 

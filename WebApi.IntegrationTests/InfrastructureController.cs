@@ -1,3 +1,4 @@
+using Application.Users.RegisterUser;
 using Domain.Shared;
 using Mediator;
 using Microsoft.AspNetCore.Mvc;
@@ -26,6 +27,25 @@ public sealed class InfrastructureController(ISender sender) : ApiController(sen
 
     [HttpDelete("{id:guid}")]
     public IActionResult Delete(Guid id) => HandleFailure(Result.Failure(Error.Conflict));
+
+    [HttpGet("errors/{type}")]
+    public IActionResult Failure(ErrorType type)
+    {
+        var error = type is ErrorType.Failure or ErrorType.None
+            ? new Error("Internal.DatabaseFailure", ApiFactory.SensitiveMessage, type)
+            : new Error("Public.Code", "Public message.", type);
+
+        return HandleFailure(Result.Failure(error));
+    }
+
+    [HttpGet("registration-failure")]
+    public IActionResult RegistrationFailure() =>
+        HandleFailure(Result.Failure<RegisterUserResponse>(RegistrationErrors.Failed));
+
+    [HttpGet("validation-errors")]
+    public IActionResult ValidationErrors() =>
+        HandleFailure(ValidationResult<RegisterUserResponse>.WithErrors(
+            [RegistrationErrors.EmailRequired, RegistrationErrors.PasswordRequired]));
 
     [HttpGet("database")]
     public async Task<IActionResult> QueryDatabase([FromServices] ApplicationDbContext db, CancellationToken token)
