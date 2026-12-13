@@ -3,9 +3,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
-using Persistence;
 using Serilog.Core;
 
 namespace WebApi.IntegrationTests;
@@ -21,7 +19,7 @@ public sealed class ApiFactory(string minimumLevel = "Information",
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
-        // Production skips startup migrations; this host never uses a database provider.
+        // Production skips startup migrations; this host never opens a database connection.
         builder.UseEnvironment("Production");
         builder.UseSetting("OpenTelemetry:OtlpEnabled", "false");
         // Host settings are visible before Program registers persistence services.
@@ -47,7 +45,6 @@ public sealed class ApiFactory(string minimumLevel = "Information",
                     return databaseHealth?.Invoke() ?? HealthCheckResult.Healthy();
                 });
             });
-            services.RemoveAll<ApplicationDbContext>();
             services.AddSingleton<ILogEventSink>(Sink);
             services.AddControllers().AddApplicationPart(typeof(InfrastructureController).Assembly);
         });

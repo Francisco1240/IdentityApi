@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.EntityFrameworkCore;
+using Persistence.Identity;
 
 namespace Persistence
 {
@@ -29,6 +30,10 @@ namespace Persistence
                         throw new NotSupportedException($"DbProvider '{provider}' no soportado.");
                 }
             });
+
+            services.AddIdentityCore<ApplicationUser>()
+                .AddRoles<ApplicationRole>()
+                .AddEntityFrameworkStores<ApplicationDbContext>();
 
             return services;
         }

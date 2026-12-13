@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Francisco1240/IdentityApi/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Francisco1240/IdentityApi/actions/workflows/ci.yml)
 
-IdentityApi derives from ApiBase v1.4.0. The Country/Person sample domain and its HTTP endpoints have been removed. ASP.NET Core Identity and OpenIddict are not implemented yet. This is a development baseline, not a production deployment configuration.
+IdentityApi derives from ApiBase v1.4.0. The Country/Person sample domain and its HTTP endpoints have been removed. ASP.NET Core Identity now provides the user/role persistence foundation; authentication endpoints and OpenIddict are not implemented. This is a development baseline, not a production deployment configuration.
 
 ## Architecture
 
@@ -20,7 +20,9 @@ WebApi.IntegrationTests -> WebApi
 
 Domain retains Result, Error, ErrorType and validation results. Application retains CQRS contracts and Mediator 3.0.2, with scoped mediator registration and internal generated types. There are currently no business commands or handlers. No placeholder handlers or diagnostic controllers have been added to production.
 
-Persistence retains EF Core, Npgsql, ApplicationDbContext and migration history. The current EF model contains no business entities. The sample repositories, IRepository, IUnitOfWork, UnitOfWork and repository scanning have been removed. The unused Scrutor package reference was also removed; no new package was added. Future identity operations should introduce only the contracts they actually need.
+Persistence owns ApplicationUser and ApplicationRole, both with Guid identifiers generated on construction. ApplicationDbContext inherits IdentityDbContext<ApplicationUser, ApplicationRole, Guid>, calls the base model configuration first, and retains assembly configuration scanning. AddPersistence registers AddIdentityCore, AddRoles and AddEntityFrameworkStores with framework defaults. Microsoft.AspNetCore.Identity.EntityFrameworkCore 10.0.16 is referenced directly only by Persistence. Domain and Application remain independent of Identity types; all project references are unchanged.
+
+No custom password, email, lockout or authorization policy is configured. There are no seeded accounts, extra profile fields, token providers, SignInManager registration, cookies, JWT or Identity endpoints. The sample repositories, IRepository, IUnitOfWork, UnitOfWork and Scrutor scanning remain removed. Future identity operations should introduce only the application contracts they actually need, without exposing framework managers or IdentityResult to the inner layers.
 
 WebApi retains controller infrastructure, ApiController error mapping, ProblemDetails, exception handling, Swagger, Serilog, OpenTelemetry and health checks. There are no business HTTP endpoints. Swagger is available in Development, with no sample CRUD operations.
 
@@ -28,6 +30,7 @@ WebApi retains controller infrastructure, ApiController error mapping, ProblemDe
 
 - .NET / ASP.NET Core runtime 10.0.16; SDK 10.0.405 with patch roll-forward within the selected feature band (`global.json`).
 - EF Core tooling 10.0.16, Npgsql EF provider 10.0.4, PostgreSQL 18.
+- ASP.NET Core Identity EF stores 10.0.16 (MIT); Core and Stores arrive transitively.
 - Mediator.Abstractions and private Mediator.SourceGenerator 3.0.2.
 - Serilog 4.4.2, Serilog.AspNetCore 10.0.0, OpenTelemetry 1.21.0.
 - xUnit v3 (`xunit.v3.mtp-v2` 4.0.3), Microsoft Testing Platform 2.5.3.
@@ -73,7 +76,9 @@ Do not copy or alter ApiBase secrets. Direct HTTP uses 8081; the HTTPS profile u
 
 ## Migration transition: review before starting Development
 
-The applied historical migration `20261127051136_InitialCreate` and its designer are preserved unchanged. The new migration `20261211235118_RemoveSampleDomain` removes Person first and Country second. The snapshot now represents an empty business model.
+The historical migrations `20261127051136_InitialCreate` and `20261211235118_RemoveSampleDomain`, including their designers, are preserved unchanged. RemoveSampleDomain removes Person first and Country second.
+
+`20261213052314_AddAspNetCoreIdentity` adds the seven conventional Identity tables: AspNetUsers, AspNetRoles, AspNetUserRoles, AspNetUserClaims, AspNetRoleClaims, AspNetUserLogins and AspNetUserTokens. User/role primary and foreign keys use PostgreSQL uuid. Normalized user and role names have unique indexes; normalized email has a non-unique index. The snapshot now represents this model. Up creates tables and indexes without seed data or changes to existing tables; Down drops the Identity tables and their data. This migration was applied transactionally to the local IdentityApiDb on 2026-12-13 after verifying the two prior history entries. Validation confirmed seven Identity tables, uuid user/role keys, indexes and foreign keys, with Country and Person absent. No development users or roles were created. The API image was rebuilt; Swagger, OpenAPI and both health checks returned HTTP 200. IdentityApi containers were stopped and the existing volume retained; ApiBase was unchanged. Other databases still require an authorized migration.
 
 RemoveSampleDomain was validated and applied to the local IdentityApi development database on 2026-12-12, after confirming that both sample tables were empty. Both migrations remain in EF history and both tables are absent. The volume was retained and the IdentityApi containers were stopped afterward. This local validation does not imply that other databases have been migrated. Its Up operation destroys any remaining rows in the two sample tables. Down reconstructs their schema, foreign key and index, but cannot restore deleted data.
 
@@ -81,14 +86,20 @@ Before an authorized future application:
 
 1. Inspect the IdentityApi database for data that needs preservation and back it up if necessary.
 2. Review the new migration and its SQL.
-3. Validate a fresh database and an upgrade from InitialCreate using the isolated PostgreSQL suite.
+3. Validate a fresh database and upgrades from InitialCreate and RemoveSampleDomain using the isolated PostgreSQL suite.
 4. Apply the reviewed migration only to IdentityApi in a separately authorized operation.
 
-The existing `identityapi_postgres_data` volume remains intact. Do not delete it, rewrite migration history, manually clear `__EFMigrationsHistory`, or use EnsureCreated. A fresh database applies InitialCreate followed by RemoveSampleDomain; an existing database advances from its recorded migration.
+The existing `identityapi_postgres_data` volume remains intact. Do not delete it, rewrite migration history, manually clear `__EFMigrationsHistory`, or use EnsureCreated. A fresh database applies InitialCreate, RemoveSampleDomain and AddAspNetCoreIdentity in order; an existing database advances from its recorded migration.
 
-**Development startup automatically invokes Database.Migrate(). Starting the API in Development after this change can apply the destructive migration.** Production does not apply migrations automatically. Schema deployment must be explicit there. Readiness checks connectivity, not migration compatibility.
+**Development startup automatically invokes Database.Migrate(). Starting the API in Development can apply every pending migration, including AddAspNetCoreIdentity (and the destructive RemoveSampleDomain on older databases).** Production does not apply migrations automatically. Schema deployment must be explicit there. Readiness checks connectivity, not migration compatibility.
 
-The local EF tool is pinned in `.config/dotnet-tools.json`. To scaffold a future migration without using development secrets or startup migration behavior, use Production and a dummy connection in a temporary process environment. Do not run `database update` as part of scaffolding. The current empty model may produce an EF warning that no IEntityTypeConfiguration implementations were found; no fake entity is required.
+The local EF tool is pinned in `.config/dotnet-tools.json`. To scaffold or script migrations without using development secrets or startup migration behavior, use Production and a dummy connection in a temporary process environment. Do not run `database update` as part of scaffolding. Assembly scanning may produce an EF warning that no IEntityTypeConfiguration implementations were found: Identity configures its model through the base context, so no placeholder configuration is required.
+
+SQL review command (after building, with the temporary Production environment and dummy connection configured):
+
+```sh
+dotnet ef migrations script 20261211235118_RemoveSampleDomain AddAspNetCoreIdentity --project Persistence --startup-project WebApi --configuration Release --no-build
+```
 
 ## Running Compose after migration approval
 
@@ -125,7 +136,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 22 cases:
+The Docker-free suite has 24 cases:
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
@@ -134,10 +145,11 @@ The Docker-free suite has 22 cases:
 | HTTP logging | 9 | Safe route templates, payload/query exclusion, generic errors and fallback, 4xx mapping, correlation, host isolation, levels, properties and scopes |
 | Health checks | 7 | Liveness independence, readiness and native 503 responses, logging levels and correlation |
 | HTTP telemetry | 2 | Incoming context propagation, Serilog correlation, native HTTP/runtime metrics |
+| Identity composition/model | 2 | Scoped managers/stores/context, Guid keys and snapshot consistency without a database connection |
 
-The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with dummy configuration, no DbContext, a health-check double and OTLP disabled.
+The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
-Four additional PostgreSQL tests remain under `Category=PostgreSql` (26 total): fresh migration history/table removal, upgrade from InitialCreate, readiness recovery, and an Npgsql child span from a read-only SELECT 1 through a test-only endpoint. All 26 tests passed during local validation on 2026-12-12. The Docker-free command alone does not execute these four tests. After the .NET / EF Core 10.0.16 update, restore, Release build, all 26 tests (including PostgreSQL), and the direct/transitive NuGet vulnerability check passed. Validation used the globally installed SDK 10.0.405; the rebuilt IdentityApi image also passed Swagger and health checks with runtime 10.0.16.
+Nine PostgreSQL tests are under `Category=PostgreSql` (33 total). The four existing cases cover migration history/sample-table removal, upgrade from InitialCreate, readiness recovery and a database telemetry span. Five new cases cover upgrade from RemoveSampleDomain, persisted users and password hashes, invalid-password rejection without persistence, normalized duplicate-user rejection, and role assignment/removal. They use the real Identity managers and PostgreSQL stores. All 33 tests passed on 2026-12-13, including the nine PostgreSQL cases in an isolated Testcontainers database. The first full run exposed stale tracked membership during role-test cleanup; cleanup now uses the scope that removed the membership, and the complete suite passed on rerun.
 
 The fixture owns one `postgres:18.7` container, a dynamic port, an `identityapi_tests_<GUID>` database and random credentials. It never reads development secrets or accepts an external connection. It applies migrations with MigrateAsync and disposes its resources with Ryuk enabled. The upgrade test restores the latest schema in finally; no sample-table TRUNCATE remains. The outage test pauses only its own disposable database and resumes it in finally. These tests run sequentially within their collection.
 
@@ -147,7 +159,7 @@ Only when Docker operations are authorized:
 dotnet test --solution IdentityApi.sln --configuration Release --no-build
 ```
 
-CI retains restore, Release build and the full suite on pushes and pull requests. TestServer does not validate real TLS, Kestrel networking or the Compose deployment. Counts reflect the current infrastructure-only state, not the original 76 sample-domain cases.
+CI retains restore, Release build and the full suite on pushes and pull requests. TestServer does not validate real TLS, Kestrel networking or the Compose deployment. Counts reflect the infrastructure and Identity foundation, not the original 76 sample-domain cases.
 
 ## Logging, errors and telemetry
 

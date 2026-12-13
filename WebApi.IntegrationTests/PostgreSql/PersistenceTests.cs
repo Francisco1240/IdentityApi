@@ -17,11 +17,35 @@ public sealed class PersistenceTests(PostgreSqlFixture fixture)
         var applied = (await db.Database.GetAppliedMigrationsAsync(TestContext.Current.CancellationToken)).ToArray();
         Assert.Contains("20261127051136_InitialCreate", applied);
         Assert.Contains(applied, name => name.EndsWith("_RemoveSampleDomain"));
+        Assert.Contains(applied, name => name.EndsWith("_AddAspNetCoreIdentity"));
         Assert.Empty(await db.Database.GetPendingMigrationsAsync(TestContext.Current.CancellationToken));
         var count = await db.Database.SqlQueryRaw<int>(
             "SELECT count(*)::int AS \"Value\" FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('Country', 'Person')")
             .SingleAsync(TestContext.Current.CancellationToken);
         Assert.Equal(0, count);
+        Assert.False(await db.Users.AnyAsync(TestContext.Current.CancellationToken));
+        Assert.False(await db.Roles.AnyAsync(TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task UpgradeFromRemoveSampleDomain_CreatesIdentitySchema()
+    {
+        using var scope = fixture.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var migrator = db.GetService<IMigrator>();
+        try
+        {
+            await migrator.MigrateAsync("20261211235118_RemoveSampleDomain", TestContext.Current.CancellationToken);
+            var count = await db.Database.SqlQueryRaw<int>(
+                "SELECT count(*)::int AS \"Value\" FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'AspNet%'")
+                .SingleAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(0, count);
+        }
+        finally
+        {
+            await migrator.MigrateAsync(cancellationToken: CancellationToken.None);
+        }
+        await Migrations_RemoveSampleTablesAndPreserveHistory();
     }
 
     [Fact]
