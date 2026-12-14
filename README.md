@@ -40,13 +40,17 @@ The adapter maps recognized Identity error codes to fixed Application-owned mess
 
 Cancellation is checked before registration starts. UserManager.CreateAsync has no cancellation-token overload, so an already-started write is not claimed to be cancellable and a completed write is not reported as cancelled. No extra SaveChanges or transaction is added.
 
-This is an internal use case. ApiController.HandleFailure maps Registration.Failed to a generic HTTP 500 response. Before exposing registration publicly, define the account-enumeration response policy. Email confirmation and authentication remain separate work.
+This is an internal use case. ApiController.HandleFailure maps Registration.Failed to a generic HTTP 500 response. Before exposing registration publicly, define the account-enumeration response policy. Email confirmation runs as a separate command.
 
-## Email confirmation foundations
+## Email confirmation
 
 Persistence uses the ASP.NET Core shared framework and registers Identity's default token providers. `UserManager` can generate and validate email confirmation tokens with the native Data Protection provider. Its default lifetime is 24 hours. Tokens are bound to the user ID, purpose and security stamp. Rotating the stamp invalidates existing tokens. Generating another token does not revoke earlier ones. Identity persists the confirmation flag in the existing `EmailConfirmed` column without storing individual confirmation tokens.
 
-`SignIn.RequireConfirmedEmail` is enabled for future sign-in checks. Registration still creates an unconfirmed account and returns only its ID. This phase adds no email delivery, confirmation workflow, authentication or HTTP routes. A future sign-in implementation must enforce the policy.
+`SignIn.RequireConfirmedEmail` is enabled for future sign-in checks. Registration still creates an unconfirmed account and returns only its ID. A future sign-in implementation must enforce the policy. Email delivery, resending, authentication and HTTP endpoints remain out of scope.
+
+Mediator dispatches `ConfirmEmailCommand` with the user ID and a code containing the UTF-8 bytes of the native token encoded as unpadded Base64Url. The handler delegates to the scoped `IEmailConfirmationService` in Persistence and returns a non-generic `Result`. The adapter limits the encoded input to 4,096 characters and requires canonical encoding. Missing accounts, malformed codes and invalid or expired tokens produce the same validation error, `EmailConfirmation.InvalidCode`. Never log the command payload, code or decoded token.
+
+Identity verifies the token before confirming the account. A repeat request must still present a valid token and performs no second write. After a concurrency failure, the adapter detaches the failed update, reloads the account and verifies the token again. Only a confirmed account with the same email can yield success. An unresolved write conflict or an unexpected Identity error returns `EmailConfirmation.Failed`. Store exceptions propagate after cleanup.
 
 WebApi sets the Data Protection application name to `IdentityApi`. Outside Compose, omitting `DataProtection:KeysPath` uses the framework's default key storage. Compose mounts the dedicated keys volume at `/var/identityapi/keys` and sets `DataProtection__KeysPath` to its `ring` subdirectory. On first mount, a new volume inherits the directory prepared in the image for `APP_UID` with mode `0700`. Keep the volume across API replacements. Losing the keys invalidates outstanding tokens.
 
@@ -165,7 +169,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 67 cases:
+The Docker-free suite has 84 cases:
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
@@ -178,15 +182,16 @@ The Docker-free suite has 67 cases:
 | Identity composition/model | 2 | Scoped managers/stores/context, Guid keys, unique email index and snapshot consistency without a database connection |
 | Identity policies | 8 | ASCII/Unicode length boundaries, spaces, native hashing, unique-email option and unrestricted username character set |
 | Email confirmation tokens | 5 | Native provider and lifetime, tampering, user/purpose/stamp binding, expiration and key persistence across isolated hosts |
+| ConfirmEmail command and service | 17 | Input validation, safe serialization, cancellation, Mediator dispatch, token checks on repeated requests, conflict resolution and failed update cleanup |
 | Registration adapter | 15 | Safe error translation, multiple errors and precedence, duplicate insert cleanup, unrelated exception propagation, response shape and cancellation |
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
-**All 88 tests passed in Release**, including 67 Docker-free cases and 21 PostgreSQL cases using Testcontainers. No tests failed or were skipped.
+**All 108 tests passed in Release**, including 84 Docker-free cases and 24 PostgreSQL cases using Testcontainers. No tests failed or were skipped.
 
 Separate Compose validation confirmed that the API ran as UID 1654 with mode `0700` on the key directory and `0600` on the key file. After the API container was recreated with the same volume, the native provider accepted a previously issued token and rejected it after the security stamp changed.
 
-The 21 tests under `Category=PostgreSql` include 16 cases covering migrations, readiness recovery, telemetry, Identity stores, roles, password policies and email uniqueness. Four cases exercise RegisterUser through Mediator and the real PostgreSQL stores. They verify international email registration and duplicate detection, invalid email rejection, short password rejection and concurrent registration. One case rotates the security stamp, rejects the old token and verifies a successful confirmation from a separate database scope.
+The 24 tests under `Category=PostgreSql` include 16 cases covering migrations, readiness recovery, telemetry, Identity stores, roles, password policies and email uniqueness. Four cases exercise RegisterUser through Mediator and the real PostgreSQL stores. They verify international email registration and duplicate detection, invalid email rejection, short password rejection and concurrent registration. One case rotates the security stamp, rejects the old token and verifies a successful confirmation from a separate database scope. Three more exercise ConfirmEmail through Mediator, covering repeated requests, stamp changes across scopes, unknown accounts, wrong-user tokens and concurrent writes.
 
 The concurrency test verifies that exactly one account persists and the other command returns a conflict. The losing context detaches the rejected user, keeps an unrelated role tracked and successfully saves a change to that role. The registration tests also check captured Serilog events for the supplied passwords and stored password hashes.
 

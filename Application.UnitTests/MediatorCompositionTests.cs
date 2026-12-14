@@ -13,6 +13,7 @@ public sealed class MediatorCompositionTests
         var services = new ServiceCollection();
         services.AddApplication();
         services.AddScoped<IUserRegistrationService, RegistrationStub>();
+        services.AddScoped<IEmailConfirmationService, ConfirmationStub>();
         using var provider = services.BuildServiceProvider(new ServiceProviderOptions
         {
             ValidateScopes = true,
