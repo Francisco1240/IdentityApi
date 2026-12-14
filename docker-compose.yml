@@ -26,13 +26,17 @@ services:
       ASPNETCORE_HTTP_PORTS: "8080"
       ASPNETCORE_ENVIRONMENT: "Development"
       Development__DisableHttpsRedirection: "true"
+      DataProtection__KeysPath: "/var/identityapi/keys/ring"
       DbProvider: "postgresql"
       ConnectionStrings__Database: "Host=db;Port=5432;Database=${POSTGRES_DB};Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD};GSS Encryption Mode=Disable"
     ports:
       - "127.0.0.1:8081:8080"
+    volumes:
+      - dataprotection_keys:/var/identityapi/keys
     depends_on:
       db:
         condition: service_healthy
 
 volumes:
   postgres_data:
+  dataprotection_keys:

@@ -22,7 +22,9 @@ Domain retains Result, Error, ErrorType and validation results. Application reta
 
 Persistence owns ApplicationUser and ApplicationRole, both with Guid identifiers generated on construction. ApplicationDbContext inherits IdentityDbContext<ApplicationUser, ApplicationRole, Guid>, calls the base model configuration first, and retains assembly configuration scanning. AddPersistence registers AddIdentityCore, AddRoles and AddEntityFrameworkStores with the policies described below. Microsoft.AspNetCore.Identity.EntityFrameworkCore 10.0.16 is referenced directly only by Persistence. Domain and Application remain independent of Identity, EF Core and Npgsql types. Persistence implements the Application-owned contract through its new inward project reference.
 
-Passwords must contain 15 to 128 Unicode scalar values (code points, not UTF-16 units or grapheme clusters). A single length validator replaces the default validator, with no digit, case, symbol or distinct-character requirements. Spaces (including all-space input) and Unicode are accepted without trimming, normalization or truncation. Identity retains its native PasswordHasher and hash verification. No custom lockout or authorization policy is configured. There are no seeded accounts, extra profile fields, token providers, SignInManager registration, cookies, JWT or Identity endpoints. The sample repositories, IRepository, IUnitOfWork, UnitOfWork and Scrutor scanning remain removed. Future identity operations should introduce only the application contracts they actually need, without exposing framework managers or IdentityResult to the inner layers.
+Passwords must contain 15 to 128 Unicode scalar values (code points, not UTF-16 units or grapheme clusters). A single length validator replaces the default validator, with no digit, case, symbol or distinct-character requirements. Spaces (including all-space input) and Unicode are accepted without trimming, normalization or truncation. Identity retains its native PasswordHasher and hash verification. No custom lockout or authorization policy is configured. There are no seeded accounts, extra profile fields, SignInManager registration, cookies, JWT or Identity endpoints. The sample repositories, IRepository, IUnitOfWork, UnitOfWork and Scrutor scanning remain removed. Future identity operations should introduce only the application contracts they actually need, without exposing framework managers or IdentityResult to the inner layers.
+
+**Pending before production — common and compromised passwords.** Add a second `IPasswordValidator<ApplicationUser>` that compares the full password against a maintained blocklist during registration and password changes. Document the source, license and refresh process. Include breached passwords and at least 3,000 frequent values compatible with the length policy. Preserve the native hasher and avoid logging passwords or hashes. This check is not implemented. See [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html#passwordver) and [OWASP ASVS 6.2.4 and 6.2.12](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x15-V6-Authentication.md).
 
 WebApi retains controller infrastructure, ApiController error mapping, ProblemDetails, exception handling, Swagger, Serilog, OpenTelemetry and health checks. There are no business HTTP endpoints. Swagger is available in Development, with no sample CRUD operations.
 
@@ -39,6 +41,16 @@ The adapter maps recognized Identity error codes to fixed Application-owned mess
 Cancellation is checked before registration starts. UserManager.CreateAsync has no cancellation-token overload, so an already-started write is not claimed to be cancellable and a completed write is not reported as cancelled. No extra SaveChanges or transaction is added.
 
 This is an internal use case. ApiController.HandleFailure maps Registration.Failed to a generic HTTP 500 response. Before exposing registration publicly, define the account-enumeration response policy. Email confirmation and authentication remain separate work.
+
+## Email confirmation foundations
+
+Persistence uses the ASP.NET Core shared framework and registers Identity's default token providers. `UserManager` can generate and validate email confirmation tokens with the native Data Protection provider. Its default lifetime is 24 hours. Tokens are bound to the user ID, purpose and security stamp. Rotating the stamp invalidates existing tokens. Generating another token does not revoke earlier ones. Identity persists the confirmation flag in the existing `EmailConfirmed` column without storing individual confirmation tokens.
+
+`SignIn.RequireConfirmedEmail` is enabled for future sign-in checks. Registration still creates an unconfirmed account and returns only its ID. This phase adds no email delivery, confirmation workflow, authentication or HTTP routes. A future sign-in implementation must enforce the policy.
+
+WebApi sets the Data Protection application name to `IdentityApi`. Outside Compose, omitting `DataProtection:KeysPath` uses the framework's default key storage. Compose mounts the dedicated keys volume at `/var/identityapi/keys` and sets `DataProtection__KeysPath` to its `ring` subdirectory. On first mount, a new volume inherits the directory prepared in the image for `APP_UID` with mode `0700`. Keep the volume across API replacements. Losing the keys invalidates outstanding tokens.
+
+**Pending before production — Data Protection keys.** The development volume provides persistence and filesystem permissions. Configure explicit encryption at rest and protected backups before deployment. Replicas in the same environment must share a key ring. Isolate key storage across environments and from ApiBase. Never commit keys or log token values.
 
 ## Toolchain
 
@@ -75,7 +87,8 @@ Compose inserts the password into a connection string. Use a long random alphanu
 | Database connection inside Compose | `db:5432` |
 | Database / local role | `IdentityApiDb` / `identityapi` |
 | Network | `identityapi_default` |
-| Persistent volume | `identityapi_postgres_data` |
+| PostgreSQL volume | `identityapi_postgres_data` |
+| Data Protection volume | `identityapi_dataprotection_keys` |
 | Containers | `identityapi-api-1`, `identityapi-db-1` |
 
 Keep `name: identityapi`; `-p` and `COMPOSE_PROJECT_NAME` can override it. Do not reuse ApiBase's Compose project, network or volume. The logical volume `postgres_data` mounts `/var/lib/postgresql`, preserving the PostgreSQL 18 data layout. Services remain `api` and `db` without fixed container names.
@@ -132,7 +145,7 @@ Invoke-WebRequest http://localhost:8081/health/live
 Invoke-WebRequest http://localhost:8081/health/ready
 ```
 
-To stop only IdentityApi while preserving its containers and volume:
+To stop only IdentityApi while preserving its containers and both volumes:
 
 ```sh
 docker compose -p identityapi --env-file .env stop
@@ -152,7 +165,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 62 cases:
+The Docker-free suite has 67 cases:
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
@@ -164,13 +177,16 @@ The Docker-free suite has 62 cases:
 | HTTP telemetry | 2 | Incoming context propagation, Serilog correlation, native HTTP/runtime metrics |
 | Identity composition/model | 2 | Scoped managers/stores/context, Guid keys, unique email index and snapshot consistency without a database connection |
 | Identity policies | 8 | ASCII/Unicode length boundaries, spaces, native hashing, unique-email option and unrestricted username character set |
+| Email confirmation tokens | 5 | Native provider and lifetime, tampering, user/purpose/stamp binding, expiration and key persistence across isolated hosts |
 | Registration adapter | 15 | Safe error translation, multiple errors and precedence, duplicate insert cleanup, unrelated exception propagation, response shape and cancellation |
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
-**All 82 tests passed in Release** on 2026-12-13, including 62 Docker-free cases and 20 PostgreSQL cases using Testcontainers. No tests failed or were skipped.
+**All 88 tests passed in Release**, including 67 Docker-free cases and 21 PostgreSQL cases using Testcontainers. No tests failed or were skipped.
 
-The 20 tests under `Category=PostgreSql` include the 16 existing cases covering migrations, readiness recovery, telemetry, Identity stores, roles, password policies and email uniqueness. Four cases exercise RegisterUser through Mediator and the real PostgreSQL stores. They verify international email registration and duplicate detection, invalid email rejection, short password rejection and concurrent registration.
+Separate Compose validation confirmed that the API ran as UID 1654 with mode `0700` on the key directory and `0600` on the key file. After the API container was recreated with the same volume, the native provider accepted a previously issued token and rejected it after the security stamp changed.
+
+The 21 tests under `Category=PostgreSql` include 16 cases covering migrations, readiness recovery, telemetry, Identity stores, roles, password policies and email uniqueness. Four cases exercise RegisterUser through Mediator and the real PostgreSQL stores. They verify international email registration and duplicate detection, invalid email rejection, short password rejection and concurrent registration. One case rotates the security stamp, rejects the old token and verifies a successful confirmation from a separate database scope.
 
 The concurrency test verifies that exactly one account persists and the other command returns a conflict. The losing context detaches the rejected user, keeps an unrelated role tracked and successfully saves a change to that role. The registration tests also check captured Serilog events for the supplied passwords and stored password hashes.
 

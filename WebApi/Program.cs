@@ -1,4 +1,5 @@
 using Application;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
@@ -16,6 +17,14 @@ try
     builder.Services.AddApplicationTelemetry(builder.Configuration, builder.Environment);
     builder.Services.AddApplication();
     builder.Services.AddPersistence(builder.Configuration);
+
+    var protection = builder.Services.AddDataProtection().SetApplicationName("IdentityApi");
+    var keysPath = builder.Configuration["DataProtection:KeysPath"];
+    if (!string.IsNullOrWhiteSpace(keysPath))
+    {
+        protection.PersistKeysToFileSystem(new DirectoryInfo(keysPath));
+    }
+
     builder.Services.AddHealthChecks()
         .AddDbContextCheck<ApplicationDbContext>(
             name: "postgresql",

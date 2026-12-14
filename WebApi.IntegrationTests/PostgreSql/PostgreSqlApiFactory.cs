@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
@@ -18,8 +19,10 @@ internal sealed class PostgreSqlApiFactory(string connectionString) : WebApplica
         // Production prevents Program from applying migrations or loading Development User Secrets.
         builder.UseEnvironment("Production");
         builder.UseSetting("OpenTelemetry:OtlpEnabled", "false");
+        builder.UseSetting("DataProtection:KeysPath", string.Empty);
         builder.ConfigureTestServices(services =>
         {
+            services.AddDataProtection().UseEphemeralDataProtectionProvider();
             services.AddSingleton<ILogEventSink>(Logs);
             services.AddControllers().AddApplicationPart(typeof(InfrastructureController).Assembly);
             services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(Traces));

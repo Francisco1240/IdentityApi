@@ -34,6 +34,7 @@ namespace Persistence
                 }
             });
 
+            services.AddDataProtection();
             services.AddIdentityCore<ApplicationUser>(options =>
                 {
                     options.Password.RequiredLength = 15;
@@ -43,12 +44,14 @@ namespace Persistence
                     options.Password.RequireUppercase = false;
                     options.Password.RequireNonAlphanumeric = false;
                     options.User.RequireUniqueEmail = true;
+                    options.SignIn.RequireConfirmedEmail = true;
                     // Email validation remains enabled; do not restrict email-based usernames
                     // to Identity's default ASCII whitelist.
                     options.User.AllowedUserNameCharacters = string.Empty;
                 })
                 .AddRoles<ApplicationRole>()
-                .AddEntityFrameworkStores<ApplicationDbContext>();
+                .AddEntityFrameworkStores<ApplicationDbContext>()
+                .AddDefaultTokenProviders();
 
             // Replace only password validation, retaining Identity's native password hasher.
             services.Replace(ServiceDescriptor.Scoped<IPasswordValidator<ApplicationUser>, PasswordLengthValidator>());

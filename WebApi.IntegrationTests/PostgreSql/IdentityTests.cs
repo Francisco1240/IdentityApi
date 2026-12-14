@@ -19,6 +19,38 @@ public sealed class IdentityTests(PostgreSqlFixture fixture)
     private const string Password = "Test-only-Password42!";
 
     [Fact]
+    public async Task ConfirmEmail_PersistsConfirmationAndStampRotationInvalidatesToken()
+    {
+        using var scope = fixture.Services.CreateScope();
+        var manager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = NewUser();
+        Assert.True((await manager.CreateAsync(user, Password)).Succeeded);
+        try
+        {
+            Assert.False(await manager.IsEmailConfirmedAsync(user));
+            var original = await manager.GenerateEmailConfirmationTokenAsync(user);
+            Assert.True((await manager.UpdateSecurityStampAsync(user)).Succeeded);
+            var rejected = await manager.ConfirmEmailAsync(user, original);
+            Assert.False(rejected.Succeeded);
+            Assert.Equal("InvalidToken", Assert.Single(rejected.Errors).Code);
+            Assert.False(await manager.IsEmailConfirmedAsync(user));
+
+            var current = await manager.GenerateEmailConfirmationTokenAsync(user);
+            Assert.True((await manager.ConfirmEmailAsync(user, current)).Succeeded);
+
+            using var readScope = fixture.Services.CreateScope();
+            var reader = readScope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var saved = await reader.FindByIdAsync(user.Id.ToString());
+            Assert.NotNull(saved);
+            Assert.True(await reader.IsEmailConfirmedAsync(saved));
+        }
+        finally
+        {
+            Assert.True((await manager.DeleteAsync(user)).Succeeded);
+        }
+    }
+
+    [Fact]
     public async Task ConcurrentRegistrations_WithSameEmail_PersistOnlyOneUser()
     {
         var email = $"concurrent-{Guid.NewGuid():N}@example.test";

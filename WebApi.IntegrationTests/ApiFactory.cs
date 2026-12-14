@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -9,7 +10,8 @@ using Serilog.Core;
 namespace WebApi.IntegrationTests;
 
 public sealed class ApiFactory(string minimumLevel = "Information",
-    Func<HealthCheckResult>? databaseHealth = null) : WebApplicationFactory<Program>
+    Func<HealthCheckResult>? databaseHealth = null,
+    string? keysPath = null) : WebApplicationFactory<Program>
 {
     private int _databaseHealthCalls;
     public int DatabaseHealthCalls => Volatile.Read(ref _databaseHealthCalls);
@@ -22,6 +24,7 @@ public sealed class ApiFactory(string minimumLevel = "Information",
         // Production skips startup migrations; this host never opens a database connection.
         builder.UseEnvironment("Production");
         builder.UseSetting("OpenTelemetry:OtlpEnabled", "false");
+        builder.UseSetting("DataProtection:KeysPath", keysPath ?? string.Empty);
         // Host settings are visible before Program registers persistence services.
         builder.UseSetting("DbProvider", "postgresql");
         builder.UseSetting("ConnectionStrings:Database", "Host=127.0.0.1;Port=1;Database=unused;Username=unused;Password=unused");
@@ -35,7 +38,13 @@ public sealed class ApiFactory(string minimumLevel = "Information",
             }));
         builder.ConfigureTestServices(services =>
         {
-            // Replace only the database probe; keep production registration and endpoint selection.
+            // Only key persistence tests use a private temporary directory.
+            if (keysPath is null)
+            {
+                services.AddDataProtection().UseEphemeralDataProtectionProvider();
+            }
+
+            // Keep production health check registration and endpoint selection.
             services.PostConfigure<HealthCheckServiceOptions>(options =>
             {
                 var registration = options.Registrations.Single(check => check.Name == "postgresql");
