@@ -46,7 +46,7 @@ This is an internal use case. ApiController.HandleFailure maps Registration.Fail
 
 Persistence uses the ASP.NET Core shared framework and registers Identity's default token providers. `UserManager` can generate and validate email confirmation tokens with the native Data Protection provider. Its default lifetime is 24 hours. Tokens are bound to the user ID, purpose and security stamp. Rotating the stamp invalidates existing tokens. Generating another token does not revoke earlier ones. Identity persists the confirmation flag in the existing `EmailConfirmed` column without storing individual confirmation tokens.
 
-`SignIn.RequireConfirmedEmail` is enabled for future sign-in checks. Registration still creates an unconfirmed account and returns only its ID. A future sign-in implementation must enforce the policy. Email delivery, resending, authentication and HTTP endpoints remain out of scope.
+`SignIn.RequireConfirmedEmail` is enabled for future sign-in checks. Registration still creates an unconfirmed account and returns only its ID. A future sign-in implementation must enforce the policy. Registration and confirmation do not call the SMTP sender. Resending, authentication and HTTP endpoints remain out of scope.
 
 Mediator dispatches `ConfirmEmailCommand` with the user ID and a code containing the UTF-8 bytes of the native token encoded as unpadded Base64Url. The handler delegates to the scoped `IEmailConfirmationService` in Persistence and returns a non-generic `Result`. The adapter limits the encoded input to 4,096 characters and requires canonical encoding. Missing accounts, malformed codes and invalid or expired tokens produce the same validation error, `EmailConfirmation.InvalidCode`. Never log the command payload, code or decoded token.
 
@@ -56,11 +56,30 @@ WebApi sets the Data Protection application name to `IdentityApi`. Outside Compo
 
 **Pending before production — Data Protection keys.** The development volume provides persistence and filesystem permissions. Configure explicit encryption at rest and protected backups before deployment. Replicas in the same environment must share a key ring. Isolate key storage across environments and from ApiBase. Never commit keys or log token values.
 
+## Confirmation email transport
+
+Application defines `IConfirmationEmailSender`. WebApi provides a scoped MailKit adapter that accepts one recipient, a user ID and an already encoded confirmation code. It creates text and HTML alternatives with the same link. The link uses the configured frontend URL and a fragment containing `userId` and `code`. The sender never derives the URL from request headers. The development URL `http://localhost:5173/confirm-email` is a placeholder for a future frontend.
+
+WebApi validates both options sections at startup without contacting SMTP. Configure the following keys through environment variables or the appropriate secret store. The production defaults deliberately leave the address, URL and SMTP host unset.
+
+| Setting | Policy |
+| --- | --- |
+| `Email__FromName`, `Email__FromAddress` | A sender name and one mailbox |
+| `Email__ConfirmationUrl` | Trusted absolute HTTPS URL without user info, query or fragment. HTTP is limited to development loopback. |
+| `Smtp__Host`, `Smtp__Port` | Server hostname or IP and port 1–65535 |
+| `Smtp__Security` | Require `StartTls` or `SslOnConnect`. Only Development permits `None` for anonymous loopback or Mailpit. |
+| `Smtp__Username`, `Smtp__Password` | Configure both securely for authentication, or omit both for an anonymous relay. Never commit credentials. |
+| `Smtp__Timeout` | Total time budget from 1 to 30 seconds, default `00:00:10` |
+
+The sender propagates caller cancellation before acceptance. Timeout, rejection and connection failures return `ConfirmationEmail.DeliveryFailed`. Logs contain only sanitized failure categories. Do not enable SMTP protocol logging or link tracking. International mailboxes require SMTPUTF8 support. A successful result means the server accepted the message. A failed disconnect after acceptance preserves success. There are no automatic retries.
+
 ## Toolchain
 
 - .NET / ASP.NET Core runtime 10.0.16; SDK 10.0.405 with patch roll-forward within the selected feature band (`global.json`).
 - EF Core tooling 10.0.16, Npgsql EF provider 10.0.4, PostgreSQL 18.
 - ASP.NET Core Identity EF stores 10.0.16 (MIT); Core and Stores arrive transitively.
+- [MailKit 5.1.0](https://www.nuget.org/packages/MailKit/5.1.0) in WebApi and [MimeKit.Core 5.1.0](https://www.nuget.org/packages/MimeKit.Core) transitively, both MIT and targeting .NET 10. The runtime supplies System.Formats.Asn1.
+- [Mailpit v1.35.1](https://github.com/axllent/mailpit/releases/tag/v1.35.1) (MIT) for local development only.
 - Mediator.Abstractions and private Mediator.SourceGenerator 3.0.2.
 - Serilog 4.4.2, Serilog.AspNetCore 10.0.0, OpenTelemetry 1.21.0.
 - xUnit v3 (`xunit.v3.mtp-v2` 4.0.3), Microsoft Testing Platform 2.5.3.
@@ -93,9 +112,13 @@ Compose inserts the password into a connection string. Use a long random alphanu
 | Network | `identityapi_default` |
 | PostgreSQL volume | `identityapi_postgres_data` |
 | Data Protection volume | `identityapi_dataprotection_keys` |
-| Containers | `identityapi-api-1`, `identityapi-db-1` |
+| Mailpit SMTP from the host / Compose | `localhost:1026` / `mailpit:1025` |
+| Mailpit web interface | `http://127.0.0.1:8026` |
+| Containers | `identityapi-api-1`, `identityapi-db-1`, `identityapi-mailpit-1` |
 
-Keep `name: identityapi`; `-p` and `COMPOSE_PROJECT_NAME` can override it. Do not reuse ApiBase's Compose project, network or volume. The logical volume `postgres_data` mounts `/var/lib/postgresql`, preserving the PostgreSQL 18 data layout. Services remain `api` and `db` without fixed container names.
+Keep `name: identityapi`. The `-p` flag and `COMPOSE_PROJECT_NAME` can override it. Do not reuse ApiBase's Compose project, network or volumes. The logical volume `postgres_data` mounts `/var/lib/postgresql`, preserving the PostgreSQL 18 data layout.
+
+Mailpit captures development mail without forwarding it. Its ports bind to loopback and it has no persistent volume. Mailpit periodically prunes messages above 100 or older than one hour. Messages contain sensitive links, so use only test recipients and clear the inbox after testing. API startup and readiness do not depend on Mailpit.
 
 For direct host execution, configure `ConnectionStrings:Database` in the dedicated `IdentityApi-<GUID>` User Secrets store:
 
@@ -169,7 +192,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 84 cases:
+The Docker-free suite has 97 cases:
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
@@ -183,11 +206,14 @@ The Docker-free suite has 84 cases:
 | Identity policies | 8 | ASCII/Unicode length boundaries, spaces, native hashing, unique-email option and unrestricted username character set |
 | Email confirmation tokens | 5 | Native provider and lifetime, tampering, user/purpose/stamp binding, expiration and key persistence across isolated hosts |
 | ConfirmEmail command and service | 17 | Input validation, safe serialization, cancellation, Mediator dispatch, token checks on repeated requests, conflict resolution and failed update cleanup |
+| Confirmation email transport | 13 | Startup validation, loopback SMTP, MIME links, SMTPUTF8, TLS enforcement, rejection privacy, timeout, cancellation and input safety |
 | Registration adapter | 15 | Safe error translation, multiple errors and precedence, duplicate insert cleanup, unrelated exception propagation, response shape and cancellation |
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
-**All 108 tests passed in Release**, including 84 Docker-free cases and 24 PostgreSQL cases using Testcontainers. No tests failed or were skipped.
+**All 121 tests passed in Release**, including 97 Docker-free cases and 24 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
+
+Separate checks used the built API image and an isolated Mailpit instance with synthetic recipients. They verified SMTPUTF8, matching HTML and plain-text links, native Identity token validation, and safe failure when SMTP was unavailable. Authenticated STARTTLS succeeded with a trusted test certificate and a local revocation list. An unknown issuer and a hostname mismatch both prevented delivery. Captured local logs and traces showed no tokens, recipient addresses or credentials.
 
 Separate Compose validation confirmed that the API ran as UID 1654 with mode `0700` on the key directory and `0600` on the key file. After the API container was recreated with the same volume, the native provider accepted a previously issued token and rejected it after the security stamp changed.
 
@@ -234,6 +260,10 @@ Use a real receiver and external secrets for any OTLP authentication headers. Co
 Safe-route logging is not global redaction: HTTP spans may contain URLs and Npgsql spans may contain SQL and exception details. Do not log credentials, request bodies, authorization headers or personal data. Keep sensitive-data logging disabled and review telemetry retention/access. Tests do not validate an OTLP receiver or outgoing network calls.
 
 ## Health and production limitations
+
+**Email delivery.** Mailpit is for development only. Before deployment, verify the sending domain and test the chosen provider's TLS certificate chain, SMTPUTF8 support, delivery and bounce handling. SMTP acceptance alone cannot guarantee inbox delivery. A timeout after submitting a message can leave delivery uncertain. Retrying blindly can send duplicates.
+
+Registration does not send email yet. The frontend must handle the confirmation fragment over HTTPS and keep it out of analytics and logs. Before exposing registration or resend publicly, add rate limits and responses that prevent account enumeration. Verify redaction in the deployed telemetry pipeline, which was outside the local checks.
 
 `/health/live` checks only process availability. `/health/ready` reuses ApplicationDbContext connectivity and returns native Healthy/Unhealthy text with 200/503. Neither endpoint checks business behavior or pending migrations. Development migrations run before the endpoints become available. No custom retry policy, health publisher, container-level API healthcheck or automatic restart mechanism is configured.
 

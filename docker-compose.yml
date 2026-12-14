@@ -18,6 +18,16 @@ services:
       retries: 12
       start_period: 10s
 
+  mailpit:
+    image: axllent/mailpit:v1.35.1
+    ports:
+      - "127.0.0.1:1026:1025"
+      - "127.0.0.1:8026:8025"
+    environment:
+      MP_MAX_MESSAGES: "100"
+      MP_MAX_AGE: "1h"
+      MP_DISABLE_VERSION_CHECK: "true"
+
   api:
     build:
       context: .
@@ -27,6 +37,9 @@ services:
       ASPNETCORE_ENVIRONMENT: "Development"
       Development__DisableHttpsRedirection: "true"
       DataProtection__KeysPath: "/var/identityapi/keys/ring"
+      Smtp__Host: "mailpit"
+      Smtp__Port: "1025"
+      Smtp__Security: "None"
       DbProvider: "postgresql"
       ConnectionStrings__Database: "Host=db;Port=5432;Database=${POSTGRES_DB};Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD};GSS Encryption Mode=Disable"
     ports:

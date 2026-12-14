@@ -18,6 +18,7 @@ internal sealed class PostgreSqlApiFactory(string connectionString) : WebApplica
     {
         // Production prevents Program from applying migrations or loading Development User Secrets.
         builder.UseEnvironment("Production");
+        ApiFactory.ConfigureTestEmail(builder);
         builder.UseSetting("OpenTelemetry:OtlpEnabled", "false");
         builder.UseSetting("DataProtection:KeysPath", string.Empty);
         builder.ConfigureTestServices(services =>

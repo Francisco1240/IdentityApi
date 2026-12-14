@@ -19,10 +19,27 @@ public sealed class ApiFactory(string minimumLevel = "Information",
     public static readonly Guid FailureId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
     public const string SensitiveMessage = "password=synthetic-secret /private/customer/file.sql";
 
+    // Production test hosts must never inherit real SMTP credentials or destinations.
+    internal static void ConfigureTestEmail(IWebHostBuilder builder) =>
+        builder.ConfigureAppConfiguration((_, configuration) =>
+            configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Email:FromName"] = "IdentityApi",
+                ["Email:FromAddress"] = "no-reply@example.test",
+                ["Email:ConfirmationUrl"] = "https://example.test/confirm-email",
+                ["Smtp:Host"] = "127.0.0.1",
+                ["Smtp:Port"] = "1",
+                ["Smtp:Security"] = "StartTls",
+                ["Smtp:Username"] = "",
+                ["Smtp:Password"] = "",
+                ["Smtp:Timeout"] = "00:00:02"
+            }));
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         // Production skips startup migrations; this host never opens a database connection.
         builder.UseEnvironment("Production");
+        ConfigureTestEmail(builder);
         builder.UseSetting("OpenTelemetry:OtlpEnabled", "false");
         builder.UseSetting("DataProtection:KeysPath", keysPath ?? string.Empty);
         // Host settings are visible before Program registers persistence services.

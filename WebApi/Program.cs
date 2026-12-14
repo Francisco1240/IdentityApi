@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Persistence;
 using Serilog;
+using WebApi.Email;
 using WebApi.ExceptionHandling;
 using WebApi.Observability;
 
@@ -17,6 +18,7 @@ try
     builder.Services.AddApplicationTelemetry(builder.Configuration, builder.Environment);
     builder.Services.AddApplication();
     builder.Services.AddPersistence(builder.Configuration);
+    builder.Services.AddConfirmationEmail(builder.Configuration, builder.Environment);
 
     var protection = builder.Services.AddDataProtection().SetApplicationName("IdentityApi");
     var keysPath = builder.Configuration["DataProtection:KeysPath"];
