@@ -149,6 +149,9 @@ internal sealed class DeliveryStub : IConfirmationEmailDelivery
         return Response;
     }
 
-    public Task<Result> SendByEmailAsync(string email, CancellationToken cancellationToken) =>
-        throw new NotSupportedException();
+    public Func<string, CancellationToken, Task<Result>> OnResend { get; init; } =
+        (_, _) => throw new NotSupportedException();
+
+    public Task<Result> ResendAsync(string email, CancellationToken cancellationToken) =>
+        OnResend(email, cancellationToken);
 }

@@ -46,7 +46,7 @@ This is an internal use case. ApiController.HandleFailure maps Registration.Fail
 
 Persistence uses the ASP.NET Core shared framework and registers Identity's default token providers. `UserManager` can generate and validate email confirmation tokens with the native Data Protection provider. Its default lifetime is 24 hours. Tokens are bound to the user ID, purpose and security stamp. Rotating the stamp invalidates existing tokens. Generating another token does not revoke earlier ones. Identity persists the confirmation flag in the existing `EmailConfirmed` column without storing individual confirmation tokens.
 
-`SignIn.RequireConfirmedEmail` is enabled for future sign-in checks. A future sign-in implementation must enforce the policy. Resending, authentication and HTTP endpoints remain out of scope.
+`SignIn.RequireConfirmedEmail` is enabled for future sign-in checks. A future sign-in implementation must enforce the policy. Authentication and public registration, confirmation and resend endpoints remain out of scope.
 
 Mediator dispatches `ConfirmEmailCommand` with the user ID and a code containing the UTF-8 bytes of the native token encoded as unpadded Base64Url. The handler delegates to the scoped `IEmailConfirmationService` in Persistence and returns a non-generic `Result`. The adapter limits the encoded input to 4,096 characters and requires canonical encoding. Missing accounts, malformed codes and invalid or expired tokens produce the same validation error, `EmailConfirmation.InvalidCode`. Never log the command payload, code or decoded token.
 
@@ -61,6 +61,12 @@ WebApi sets the Data Protection application name to `IdentityApi`. Outside Compo
 Application defines `IConfirmationEmailDelivery`. Its scoped implementation in Persistence looks up an unconfirmed account by ID or normalized email through `UserManager.Users`. The read ignores tracked changes and uses only the stored address. Missing or already confirmed accounts return success without sending. For a pending account, Identity generates a native token. The service encodes it as Base64Url and calls `IConfirmationEmailSender`. Repeating delivery leaves the security stamp unchanged, so earlier valid links remain usable until expiration or invalidation.
 
 A 30-second cancellation budget covers lookup, token generation and SMTP. The SMTP timeout runs within the remaining budget. The service checks cancellation before and after native token generation, which has no cancellation parameter. Cancellation supplied directly to the delivery service propagates before acceptance. Other failures return `ConfirmationEmail.DeliveryFailed` without exposing the address, token or internal diagnostics.
+
+### Resending a confirmation email
+
+Mediator dispatches the internal `ResendEmailConfirmationCommand`. The handler trims the email, checks the 256 UTF-16 unit limit and uses the framework's `EmailAddressAttribute` for basic syntax validation. Invalid input returns the existing required, length or format validation error before any account lookup. The command hides the address from public properties, JSON and string formatting. Keep the command payload and recipient out of logs, traces and metric labels.
+
+For valid input, the handler calls `IConfirmationEmailDelivery.ResendAsync` with the caller's cancellation token. Missing, confirmed and pending accounts all return the same empty success result, as do operational failures and internal timeouts. Success does not guarantee delivery. Only a pending account with a stored address triggers an email. Caller cancellation propagates. A delivery failure sets only `resend_email_confirmation.delivery_failed=true` on the active trace.
 
 ## Confirmation email transport
 
@@ -198,12 +204,13 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 101 cases:
+The Docker-free suite has 108 cases:
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
 | Domain.UnitTests | 3 | Result contracts, defensive validation copies, Error equality |
 | Application.UnitTests | 9 | Scoped ISender dispatch, input validation, delivery only after success, result preservation despite cancellation or delivery failure, and safe command formatting/serialization |
+| ResendEmailConfirmation handler | 7 | Validation before lookup, trimmed Unicode email, uniform results, failure tracing, caller cancellation and command privacy |
 | HTTP logging | 9 | Safe route templates, payload/query exclusion, generic errors and fallback, 4xx mapping, correlation, host isolation, levels, properties and scopes |
 | HTTP error mapping | 9 | Five client error mappings, multiple validation errors, sanitized server failures, trace correlation and log checks |
 | Health checks | 7 | Liveness independence, readiness and native 503 responses, logging levels and correlation |
@@ -218,7 +225,9 @@ The Docker-free suite has 101 cases:
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
-**All 129 tests passed in Release**, including 101 Docker-free cases and 28 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
+**All 136 tests passed in Release**, including 108 Docker-free cases and 28 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
+
+Separate PostgreSQL and Mailpit checks exercised registration and resend through Mediator. Both tokens remained valid after resend, and the original link confirmed the account. Missing and confirmed accounts generated no further messages. The result stayed uniform when SMTP was unavailable or either timeout elapsed. Caller cancellation propagated without setting the delivery failure flag. No sensitive values were detected in the captured local logs or traces.
 
 A separate check with PostgreSQL and Mailpit confirmed that cancellation immediately after persistence still allowed one email to arrive. The code from that message confirmed the account in a fresh scope. Invalid and duplicate registrations generated no additional messages. With SMTP unavailable or either timeout exhausted, registration still succeeded and the account remained unconfirmed. The active trace recorded `registration.confirmation_delivery_failed=true` and retained its original status.
 
@@ -228,7 +237,7 @@ Separate Compose validation confirmed that the API ran as UID 1654 with mode `07
 
 The 28 tests under `Category=PostgreSql` include 16 cases covering migrations, readiness recovery, telemetry, Identity stores, roles, password policies and email uniqueness. Five cases exercise RegisterUser through Mediator and the real PostgreSQL stores. They cover international email registration, confirmation using the code captured by a recording sender, duplicate detection, invalid inputs, concurrent registration and persistence after delivery failure. One case rotates the security stamp, rejects the old token and verifies a successful confirmation from a separate database scope. Three more exercise ConfirmEmail through Mediator, covering repeated requests, stamp changes across scopes, unknown accounts, wrong-user tokens and concurrent writes.
 
-Three PostgreSQL delivery tests use a recording sender to verify the stored recipient, repeated token validity without writes, skipped deliveries, sanitized sender failures and cancellation. A separate local check with a stalled SMTP server verified that the 30-second delivery budget included time spent waiting for PostgreSQL.
+Three PostgreSQL delivery tests use a recording sender to verify the stored recipient, repeated token validity without writes, skipped deliveries, sanitized sender failures and cancellation. They dispatch resend through Mediator for pending, confirmed and missing accounts and simulate sender failure. A separate local check with a stalled SMTP server verified that the 30-second delivery budget included time spent waiting for PostgreSQL.
 
 The concurrency test verifies that exactly one account persists and the other command returns a conflict. The losing context detaches the rejected user, keeps an unrelated role tracked and successfully saves a change to that role. The registration tests also check captured Serilog events for the supplied passwords and stored password hashes.
 
@@ -274,9 +283,11 @@ Safe-route logging is not global redaction: HTTP spans may contain URLs and Npgs
 
 **Email delivery.** Mailpit is for development only. Before deployment, verify the sending domain and test the chosen provider's TLS certificate chain, SMTPUTF8 support, delivery and bounce handling. SMTP acceptance alone cannot guarantee inbox delivery. A timeout after submitting a message can leave delivery uncertain. Retrying blindly can send duplicates.
 
-Registration waits for one delivery attempt, so SMTP latency affects response time. A process shutdown after the database commit can interrupt delivery. There is no durable retry or resend command. Repeating registration with the same address returns a conflict and sends no email. Provide a recovery path for unconfirmed accounts before public rollout.
+Registration waits for one delivery attempt, so SMTP latency affects response time. A process shutdown after the database commit can interrupt delivery. There is no durable retry. Repeating registration with the same address returns a conflict and sends no email. The internal resend command provides a recovery path for unconfirmed accounts.
 
-The frontend must handle the confirmation fragment over HTTPS and keep it out of analytics and logs. Before exposing registration or resend publicly, add rate limits and responses that prevent account enumeration. The delivery failure flag requires an active trace. Verify telemetry redaction and monitoring in the deployed environment. Local checks did not include an external OTLP collector.
+**Account enumeration and abuse.** Local checks showed that requests for pending accounts took longer because they waited for SMTP. Requests for missing and confirmed accounts finished after the lookup. These timing differences can reveal account state even when responses are identical. Before public exposure, mitigate and measure timing differences under realistic load, use consistent public responses, and limit requests by source and normalized recipient regardless of account state. Resend cooldowns, delivery quotas and abuse monitoring without raw addresses are still pending.
+
+The frontend must handle the confirmation fragment over HTTPS and keep it out of analytics and logs. Delivery failure flags require an active trace. Verify telemetry redaction and monitoring in the deployed environment. Local checks did not include an external OTLP collector.
 
 `/health/live` checks only process availability. `/health/ready` reuses ApplicationDbContext connectivity and returns native Healthy/Unhealthy text with 200/503. Neither endpoint checks business behavior or pending migrations. Development migrations run before the endpoints become available. No custom retry policy, health publisher, container-level API healthcheck or automatic restart mechanism is configured.
 

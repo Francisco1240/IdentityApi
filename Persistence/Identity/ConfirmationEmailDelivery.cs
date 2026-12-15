@@ -16,7 +16,7 @@ internal sealed class ConfirmationEmailDelivery(
     public Task<Result> SendByIdAsync(Guid userId, CancellationToken cancellationToken) =>
         DeliverAsync(userId, null, cancellationToken);
 
-    public Task<Result> SendByEmailAsync(string email, CancellationToken cancellationToken) =>
+    public Task<Result> ResendAsync(string email, CancellationToken cancellationToken) =>
         DeliverAsync(null, email, cancellationToken);
 
     private async Task<Result> DeliverAsync(Guid? userId, string? email, CancellationToken cancellationToken)
