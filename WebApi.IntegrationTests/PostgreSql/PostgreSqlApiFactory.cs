@@ -1,3 +1,4 @@
+using Application.Abstractions.Email;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -24,6 +25,7 @@ internal sealed class PostgreSqlApiFactory(string connectionString) : WebApplica
         builder.ConfigureTestServices(services =>
         {
             services.AddDataProtection().UseEphemeralDataProtectionProvider();
+            services.AddScoped<IConfirmationEmailSender, RecordingEmailSender>();
             services.AddSingleton<ILogEventSink>(Logs);
             services.AddControllers().AddApplicationPart(typeof(InfrastructureController).Assembly);
             services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(Traces));

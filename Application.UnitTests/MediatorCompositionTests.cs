@@ -1,4 +1,5 @@
 using Mediator;
+using Application.Abstractions.Email;
 using Microsoft.Extensions.DependencyInjection;
 using Application.Abstractions.Identity;
 using Application.Users.RegisterUser;
@@ -13,6 +14,7 @@ public sealed class MediatorCompositionTests
         var services = new ServiceCollection();
         services.AddApplication();
         services.AddScoped<IUserRegistrationService, RegistrationStub>();
+        services.AddScoped<IConfirmationEmailDelivery, DeliveryStub>();
         services.AddScoped<IEmailConfirmationService, ConfirmationStub>();
         using var provider = services.BuildServiceProvider(new ServiceProviderOptions
         {
@@ -28,6 +30,8 @@ public sealed class MediatorCompositionTests
         var registration = (RegistrationStub)first.ServiceProvider.GetRequiredService<IUserRegistrationService>();
         Assert.Same(registration.Result, result);
         Assert.Equal(1, registration.Calls);
+        var delivery = (DeliveryStub)first.ServiceProvider.GetRequiredService<IConfirmationEmailDelivery>();
+        Assert.Equal(result.Value.UserId, Assert.Single(delivery.Requests));
         Assert.Throws<InvalidOperationException>(() => provider.GetRequiredService<ISender>());
     }
 }
