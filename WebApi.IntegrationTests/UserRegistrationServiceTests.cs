@@ -1,3 +1,4 @@
+using Application.Abstractions.Email;
 using Application.Abstractions.Identity;
 using Application.Users.RegisterUser;
 using Domain.Shared;
@@ -23,6 +24,7 @@ public sealed class UserRegistrationServiceTests
             ["ConnectionStrings:Database"] = "Host=127.0.0.1;Port=1;Database=unused;Username=unused"
         }).Build();
         var services = new ServiceCollection().AddLogging().AddPersistence(configuration);
+        services.AddScoped<IConfirmationEmailSender, RecordingEmailSender>();
         services.AddScoped<UserManager<ApplicationUser>>(provider => new ControlledUserManager(provider, result, exception));
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
     }

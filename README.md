@@ -56,6 +56,12 @@ WebApi sets the Data Protection application name to `IdentityApi`. Outside Compo
 
 **Pending before production — Data Protection keys.** The development volume provides persistence and filesystem permissions. Configure explicit encryption at rest and protected backups before deployment. Replicas in the same environment must share a key ring. Isolate key storage across environments and from ApiBase. Never commit keys or log token values.
 
+## Confirmation email delivery
+
+Application defines `IConfirmationEmailDelivery`. Its scoped implementation in Persistence looks up an unconfirmed account by ID or normalized email through `UserManager.Users`. The read ignores tracked changes and uses only the stored address. Missing or already confirmed accounts return success without sending. For a pending account, Identity generates a native token. The service encodes it as Base64Url and calls `IConfirmationEmailSender`. Repeating delivery leaves the security stamp unchanged, so earlier valid links remain usable until expiration or invalidation.
+
+A 30-second cancellation budget covers lookup, token generation and SMTP. The SMTP timeout runs within the remaining budget. The service checks cancellation before and after native token generation, which has no cancellation parameter. Caller cancellation propagates before acceptance. Other failures return `ConfirmationEmail.DeliveryFailed` without exposing the address, token or internal diagnostics. Automatic delivery after registration and the resend command are still pending.
+
 ## Confirmation email transport
 
 Application defines `IConfirmationEmailSender`. WebApi provides a scoped MailKit adapter that accepts one recipient, a user ID and an already encoded confirmation code. It creates text and HTML alternatives with the same link. The link uses the configured frontend URL and a fragment containing `userId` and `code`. The sender never derives the URL from request headers. The development URL `http://localhost:5173/confirm-email` is a placeholder for a future frontend.
@@ -192,7 +198,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 97 cases:
+The Docker-free suite has 99 cases:
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
@@ -207,17 +213,20 @@ The Docker-free suite has 97 cases:
 | Email confirmation tokens | 5 | Native provider and lifetime, tampering, user/purpose/stamp binding, expiration and key persistence across isolated hosts |
 | ConfirmEmail command and service | 17 | Input validation, safe serialization, cancellation, Mediator dispatch, token checks on repeated requests, conflict resolution and failed update cleanup |
 | Confirmation email transport | 13 | Startup validation, loopback SMTP, MIME links, SMTPUTF8, TLS enforcement, rejection privacy, timeout, cancellation and input safety |
+| Confirmation email delivery | 2 | Scoped registration, empty identifiers, cancellation before lookup and sanitized store failure |
 | Registration adapter | 15 | Safe error translation, multiple errors and precedence, duplicate insert cleanup, unrelated exception propagation, response shape and cancellation |
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
-**All 121 tests passed in Release**, including 97 Docker-free cases and 24 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
+**All 126 tests passed in Release**, including 99 Docker-free cases and 27 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
 
 Separate checks used the built API image and an isolated Mailpit instance with synthetic recipients. They verified SMTPUTF8, matching HTML and plain-text links, native Identity token validation, and safe failure when SMTP was unavailable. Authenticated STARTTLS succeeded with a trusted test certificate and a local revocation list. An unknown issuer and a hostname mismatch both prevented delivery. Captured local logs and traces showed no tokens, recipient addresses or credentials.
 
 Separate Compose validation confirmed that the API ran as UID 1654 with mode `0700` on the key directory and `0600` on the key file. After the API container was recreated with the same volume, the native provider accepted a previously issued token and rejected it after the security stamp changed.
 
-The 24 tests under `Category=PostgreSql` include 16 cases covering migrations, readiness recovery, telemetry, Identity stores, roles, password policies and email uniqueness. Four cases exercise RegisterUser through Mediator and the real PostgreSQL stores. They verify international email registration and duplicate detection, invalid email rejection, short password rejection and concurrent registration. One case rotates the security stamp, rejects the old token and verifies a successful confirmation from a separate database scope. Three more exercise ConfirmEmail through Mediator, covering repeated requests, stamp changes across scopes, unknown accounts, wrong-user tokens and concurrent writes.
+The 27 tests under `Category=PostgreSql` include 16 cases covering migrations, readiness recovery, telemetry, Identity stores, roles, password policies and email uniqueness. Four cases exercise RegisterUser through Mediator and the real PostgreSQL stores. They verify international email registration and duplicate detection, invalid email rejection, short password rejection and concurrent registration. One case rotates the security stamp, rejects the old token and verifies a successful confirmation from a separate database scope. Three more exercise ConfirmEmail through Mediator, covering repeated requests, stamp changes across scopes, unknown accounts, wrong-user tokens and concurrent writes.
+
+Three PostgreSQL delivery tests use a recording sender to verify the stored recipient, repeated token validity without writes, skipped deliveries, sanitized sender failures and cancellation. A separate local check with a stalled SMTP server verified that the 30-second delivery budget included time spent waiting for PostgreSQL.
 
 The concurrency test verifies that exactly one account persists and the other command returns a conflict. The losing context detaches the rejected user, keeps an unrelated role tracked and successfully saves a change to that role. The registration tests also check captured Serilog events for the supplied passwords and stored password hashes.
 

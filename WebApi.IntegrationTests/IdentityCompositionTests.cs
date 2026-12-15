@@ -1,3 +1,4 @@
+using Application.Abstractions.Email;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -19,6 +20,7 @@ public sealed class IdentityCompositionTests
                 ["ConnectionStrings:Database"] = "Host=127.0.0.1;Port=1;Database=unused;Username=unused"
             }).Build();
         return new ServiceCollection().AddLogging().AddPersistence(configuration)
+            .AddScoped<IConfirmationEmailSender, RecordingEmailSender>()
             .BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
     }
 

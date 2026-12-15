@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Persistence.Identity;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Application.Abstractions.Email;
 using Application.Abstractions.Identity;
 
 namespace Persistence
@@ -57,6 +58,7 @@ namespace Persistence
             services.Replace(ServiceDescriptor.Scoped<IPasswordValidator<ApplicationUser>, PasswordLengthValidator>());
             services.AddScoped<IUserRegistrationService, UserRegistrationService>();
             services.AddScoped<IEmailConfirmationService, EmailConfirmationService>();
+            services.AddScoped<IConfirmationEmailDelivery, ConfirmationEmailDelivery>();
 
             return services;
         }
