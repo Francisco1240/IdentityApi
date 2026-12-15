@@ -204,17 +204,17 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 108 cases:
+The Docker-free suite has 112 cases:
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
 | Domain.UnitTests | 3 | Result contracts, defensive validation copies, Error equality |
 | Application.UnitTests | 9 | Scoped ISender dispatch, input validation, delivery only after success, result preservation despite cancellation or delivery failure, and safe command formatting/serialization |
 | ResendEmailConfirmation handler | 7 | Validation before lookup, trimmed Unicode email, uniform results, failure tracing, caller cancellation and command privacy |
-| HTTP logging | 9 | Safe route templates, payload/query exclusion, generic errors and fallback, 4xx mapping, correlation, host isolation, levels, properties and scopes |
+| HTTP logging | 12 | Safe route templates, sanitized binding errors, payload/query exclusion, generic errors and fallback, correlation, host isolation, levels, properties and scopes |
 | HTTP error mapping | 9 | Five client error mappings, multiple validation errors, sanitized server failures, trace correlation and log checks |
 | Health checks | 7 | Liveness independence, readiness and native 503 responses, logging levels and correlation |
-| HTTP telemetry | 2 | Incoming context propagation, Serilog correlation, native HTTP/runtime metrics |
+| HTTP telemetry | 3 | Incoming context propagation, Serilog correlation, HTTP error span privacy, native HTTP/runtime metrics |
 | Identity composition/model | 2 | Scoped managers/stores/context, Guid keys, unique email index and snapshot consistency without a database connection |
 | Identity policies | 8 | ASCII/Unicode length boundaries, spaces, native hashing, unique-email option and unrestricted username character set |
 | Email confirmation tokens | 5 | Native provider and lifetime, tampering, user/purpose/stamp binding, expiration and key persistence across isolated hosts |
@@ -225,7 +225,7 @@ The Docker-free suite has 108 cases:
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
-**All 136 tests passed in Release**, including 108 Docker-free cases and 28 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
+**All 140 tests passed in Release**, including 112 Docker-free cases and 28 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
 
 Separate PostgreSQL and Mailpit checks exercised registration and resend through Mediator. Both tokens remained valid after resend, and the original link confirmed the account. Missing and confirmed accounts generated no further messages. The result stayed uniform when SMTP was unavailable or either timeout elapsed. Caller cancellation propagated without setting the delivery failure flag. No sensitive values were detected in the captured local logs or traces.
 
@@ -255,13 +255,15 @@ CI retains restore, Release build and the full suite on pushes and pull requests
 
 Serilog remains the only log provider. Both bootstrap and host loggers use `Application=IdentityApi`; each host owns its logger without replacing the global static logger. Configuration controls levels and compact JSON console output. Startup failures produce a nonzero exit code.
 
-HTTP completion events record method, route template, status, elapsed time and RequestId. Concrete route values and query strings are excluded; unmatched paths use `[unmatched]`. Successful health probes log at Debug; failures at Error. ILogger scopes and structured properties remain supported. Unexpected exceptions are logged internally and returned as generic 500 ProblemDetails.
+HTTP completion events record method, route template, status, elapsed time and RequestId. Both completion events and GlobalExceptionHandler diagnostics set `RequestPath` to the route template or `[unmatched]`, overriding the raw path inherited from the ASP.NET Core logging scope. Successful health probes log at Debug and failures at Error. ILogger scopes and structured properties remain supported. GlobalExceptionHandler logs the exception type and RequestId without attaching the exception, its message, inner exceptions or stack trace. Clients receive generic 500 ProblemDetails.
+
+Automatic MVC ModelState failures return 400 ProblemDetails with type `Request.Invalid`, a fixed title and detail, and a traceId. These responses omit input values, field names and parser diagnostics. An empty JSON body triggers this response. A request without a body or Content-Type returned 415 on the test controller. Application validation keeps its own error codes, messages and ordered error list.
 
 ApiController.HandleFailure maps Validation to 400, Unauthorized to 401, Forbidden to 403, NotFound to 404 and Conflict to 409. These responses expose the error code and message, so use only client-safe values. Validation results preserve all errors in order.
 
 Failure and any unmapped error type return HTTP 500 with the same generic title and detail as GlobalExceptionHandler and a traceId for correlation. The response omits internal error codes, messages and error collections. The request logs a completion at Error level without raising an exception.
 
-RequestId is the local HttpContext.TraceIdentifier; TraceId and SpanId come from Activity. The built-in ProblemDetails writer uses Activity.Id for traceId; the JSON fallback uses HttpContext.TraceIdentifier. Internal exception messages are not automatically redacted.
+RequestId is the local HttpContext.TraceIdentifier. TraceId and SpanId come from Activity. MVC ProblemDetails, including client errors from HandleFailure, and the built-in ProblemDetails writer use Activity.Id for traceId when available. The exception handler's JSON fallback uses HttpContext.TraceIdentifier.
 
 OpenTelemetry subscribes to ASP.NET Core, HttpClient and Npgsql traces and the native HTTP, Kestrel and runtime meters. The default service name is IdentityApi. There are no manual business spans, OTLP log exporters or additional observability containers.
 
@@ -277,9 +279,11 @@ OTEL_EXPORTER_OTLP_TIMEOUT=5000
 
 Use a real receiver and external secrets for any OTLP authentication headers. Compose does not automatically forward these settings from the host or .env. An explicit absolute HTTP(S) endpoint is required when enabled; backend reachability is not an API readiness dependency. SDK sampling, batching and timeouts apply.
 
-Safe-route logging is not global redaction: HTTP spans may contain URLs and Npgsql spans may contain SQL and exception details. Do not log credentials, request bodies, authorization headers or personal data. Keep sensitive-data logging disabled and review telemetry retention/access. Tests do not validate an OTLP receiver or outgoing network calls.
+Incoming HTTP error spans omit `url.path` and `url.query` while retaining the matched route template and HTTP status. Other HTTP spans may contain URLs and Npgsql spans may contain SQL and exception details. Do not log credentials, request bodies, authorization headers or personal data. Keep sensitive-data logging disabled and review telemetry retention and access. Tests do not validate an OTLP receiver or outgoing network calls.
 
 ## Health and production limitations
+
+**HTTP diagnostics.** Local checks correlated error responses with Serilog and OpenTelemetry using TestServer. Before deployment, verify redaction across Kestrel, reverse proxies, other logging scopes and the OTLP collector. Check successful requests, outgoing calls and database traces separately. Restrict access to diagnostics and set retention limits.
 
 **Email delivery.** Mailpit is for development only. Before deployment, verify the sending domain and test the chosen provider's TLS certificate chain, SMTPUTF8 support, delivery and bounce handling. SMTP acceptance alone cannot guarantee inbox delivery. A timeout after submitting a message can leave delivery uncertain. Retrying blindly can send duplicates.
 

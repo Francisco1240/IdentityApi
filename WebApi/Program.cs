@@ -1,6 +1,8 @@
 using Application;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Persistence;
@@ -32,7 +34,22 @@ try
             name: "postgresql",
             failureStatus: HealthStatus.Unhealthy,
             tags: ["ready"]);
-    builder.Services.AddControllers();
+    builder.Services.AddControllers().ConfigureApiBehaviorOptions(options =>
+    {
+        options.InvalidModelStateResponseFactory = context =>
+        {
+            // Binding errors can contain submitted values and JSON paths.
+            var http = context.HttpContext;
+            var factory = http.RequestServices.GetRequiredService<ProblemDetailsFactory>();
+            var problem = factory.CreateProblemDetails(http,
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Validation Error",
+                type: "Request.Invalid",
+                detail: "The request is invalid.");
+
+            return new BadRequestObjectResult(problem);
+        };
+    });
     builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
     builder.Services.AddProblemDetails();
     builder.Services.AddEndpointsApiExplorer();

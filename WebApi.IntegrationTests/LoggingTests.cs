@@ -1,4 +1,5 @@
 using Domain.Shared;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -33,7 +34,9 @@ public class LoggingTests
         Assert.Equal("Public.Code", problem.GetProperty("type").GetString());
         Assert.Equal("Public message.", problem.GetProperty("detail").GetString());
         Assert.Equal(JsonValueKind.Null, problem.GetProperty("errors").ValueKind);
-        Assert.Equal(LogEventLevel.Information, Assert.Single(Completions(factory)).Level);
+        var completion = Assert.Single(Completions(factory));
+        Assert.Equal(LogEventLevel.Information, completion.Level);
+        AssertCorrelated(problem, completion);
     }
 
     [Fact]
@@ -53,6 +56,40 @@ public class LoggingTests
         Assert.Equal("Email is required.", errors[0].GetProperty("message").GetString());
         Assert.Equal("Registration.PasswordRequired", errors[1].GetProperty("code").GetString());
         Assert.Equal("Password is required.", errors[1].GetProperty("message").GetString());
+        var completion = Assert.Single(Completions(factory));
+        AssertCorrelated(problem, completion);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("{\"name\":\"body-secret\",\"private-field\":")]
+    [InlineData("{\"name\":{\"private-field\":\"body-secret\"}}")]
+    public async Task InvalidModelState_ReturnsOnlyCorrelatedGenericProblemDetails(string input)
+    {
+        await using var factory = new ApiFactory();
+        using var client = factory.CreateHttpsClient();
+        using var content = new StringContent(input, System.Text.Encoding.UTF8, "application/json");
+        using var response = await client.PostAsync("/test/infrastructure", content, TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        var json = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        using var body = JsonDocument.Parse(json);
+        var problem = body.RootElement;
+        Assert.Equal(400, problem.GetProperty("status").GetInt32());
+        Assert.Equal("Request.Invalid", problem.GetProperty("type").GetString());
+        Assert.Equal("Validation Error", problem.GetProperty("title").GetString());
+        Assert.Equal("The request is invalid.", problem.GetProperty("detail").GetString());
+        Assert.False(problem.TryGetProperty("errors", out _));
+        var completion = Assert.Single(Completions(factory));
+        AssertCorrelated(problem, completion);
+        Assert.DoesNotContain(factory.Sink.Events, log => log.Exception is not null);
+        var logs = Serialize(factory.Sink.Events);
+        foreach (var marker in new[] { "body-secret", "private-field", "JsonException", "BytePositionInLine" })
+        {
+            Assert.DoesNotContain(marker, json);
+            Assert.DoesNotContain(marker, logs);
+        }
     }
 
     [Theory]
@@ -109,7 +146,8 @@ public class LoggingTests
         Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         Assert.Equal("An unexpected error occurred.", body.RootElement.GetProperty("detail").GetString());
-        var error = Assert.Single(factory.Sink.Events, log => log.Exception is not null);
+        var error = Assert.Single(factory.Sink.Events, log => log.Properties.ContainsKey("ExceptionType"));
+        Assert.DoesNotContain(factory.Sink.Events, log => log.Exception is not null);
         Assert.Equal(Scalar(error, "RequestId"), body.RootElement.GetProperty("traceId").GetString());
         Assert.DoesNotContain("synthetic-secret", body.RootElement.GetRawText());
     }
@@ -148,7 +186,7 @@ public class LoggingTests
     }
 
     [Fact]
-    public async Task Exception_ReturnsGenericProblemDetailsAndOneCorrelatedException()
+    public async Task Exception_ReturnsGenericProblemDetailsAndOneSafeCorrelatedDiagnostic()
     {
         await using var factory = new ApiFactory();
         using var client = factory.CreateHttpsClient();
@@ -161,14 +199,14 @@ public class LoggingTests
         Assert.Equal("Internal Server Error", body.RootElement.GetProperty("title").GetString());
         Assert.Equal("An unexpected error occurred.", body.RootElement.GetProperty("detail").GetString());
         var problemTraceId = body.RootElement.GetProperty("traceId").GetString();
-        var error = Assert.Single(factory.Sink.Events, log => log.Exception is not null);
-        var exception = Assert.IsType<InvalidOperationException>(error.Exception);
-        Assert.Equal(ApiFactory.SensitiveMessage, exception.Message);
-        Assert.NotNull(exception.InnerException);
+        var error = Assert.Single(factory.Sink.Events, log => log.Properties.ContainsKey("ExceptionType"));
+        Assert.Equal(LogEventLevel.Error, error.Level);
+        Assert.Equal(nameof(InvalidOperationException), Scalar(error, "ExceptionType"));
+        Assert.Equal("test/infrastructure/{id:guid}", Scalar(error, "RequestPath"));
+        Assert.DoesNotContain(factory.Sink.Events, log => log.Exception is not null);
         Assert.NotNull(Scalar(error, "RequestId"));
         // The built-in ProblemDetails writer uses Activity.Id; retain that existing contract.
         Assert.Equal($"00-{error.TraceId}-{error.SpanId}-01", problemTraceId);
-        Assert.NotEmpty(exception.StackTrace!);
         var completion = Assert.Single(Completions(factory));
         Assert.Equal(500, Scalar(completion, "StatusCode"));
         Assert.Equal(LogEventLevel.Error, completion.Level);
@@ -178,10 +216,14 @@ public class LoggingTests
         Assert.Equal(error.TraceId, completion.TraceId);
         Assert.Equal(error.SpanId, completion.SpanId);
         var json = body.RootElement.GetRawText();
-        Assert.DoesNotContain("synthetic-secret", json);
-        Assert.DoesNotContain("/private/customer", json);
+        var logs = Serialize(factory.Sink.Events);
+        foreach (var marker in new[] { "synthetic-secret", "/private/customer", "inner-synthetic-secret", "InfrastructureController.Get(" })
+        {
+            Assert.DoesNotContain(marker, json);
+            Assert.DoesNotContain(marker, logs);
+        }
         Assert.Null(completion.Exception);
-        Assert.DoesNotContain(ApiFactory.FailureId.ToString(), Serialize([completion]));
+        Assert.DoesNotContain(ApiFactory.FailureId.ToString(), logs);
     }
 
     [Fact]
@@ -276,6 +318,13 @@ public class LoggingTests
         Assert.Equal(orderId, Scalar(scoped, "OrderId"));
         var outside = Assert.Single(factory.Sink.Events, entry => entry.MessageTemplate.Text == "Outside order scope");
         Assert.False(outside.Properties.ContainsKey("OrderId"));
+    }
+
+    private static void AssertCorrelated(JsonElement problem, LogEvent completion)
+    {
+        Assert.True(ActivityContext.TryParse(problem.GetProperty("traceId").GetString(), null, out var context));
+        Assert.Equal(completion.TraceId, context.TraceId);
+        Assert.Equal(completion.SpanId, context.SpanId);
     }
 
     private static LogEvent[] Completions(ApiFactory factory) => factory.Sink.Events

@@ -38,6 +38,44 @@ public sealed class TelemetryTests
     }
 
     [Fact]
+    public async Task HttpErrors_KeepStatusAndRouteWithoutRawInputOrExceptionDetails()
+    {
+        var capture = new CaptureActivities();
+        await using var original = new ApiFactory();
+        await using var factory = original.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+            services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(capture))));
+        using var client = factory.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
+
+        foreach (var (path, status, route) in new[]
+        {
+            ("errors/binding-secret", 400, "test/infrastructure/errors/{type}"),
+            (ApiFactory.FailureId.ToString(), 500, "test/infrastructure/{id:guid}")
+        })
+        {
+            var traceId = ActivityTraceId.CreateRandom();
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"/test/infrastructure/{path}?token=query-secret");
+            request.Headers.Add("traceparent", $"00-{traceId}-0123456789abcdef-01");
+            using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+
+            Assert.Equal(status, (int)response.StatusCode);
+            var span = Assert.Single(capture.Activities, a => a.TraceId == traceId && a.Kind == ActivityKind.Server);
+            Assert.Equal(route, span.GetTagItem("http.route"));
+            Assert.Null(span.GetTagItem("url.path"));
+            Assert.Null(span.GetTagItem("url.query"));
+            Assert.Equal(status, Convert.ToInt32(span.GetTagItem("http.response.status_code")));
+            var data = string.Join(" ", span.DisplayName, span.StatusDescription, string.Join(" ", span.TagObjects),
+                string.Join(" ", span.Events.Select(e => e.Name + string.Join(" ", e.Tags))));
+            var json = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+            foreach (var marker in new[] { "binding-secret", ApiFactory.FailureId.ToString(), "query-secret",
+                         "synthetic-secret", "/private/customer", "exception.stacktrace" })
+            {
+                Assert.DoesNotContain(marker, data);
+                Assert.DoesNotContain(marker, json);
+            }
+        }
+    }
+
+    [Fact]
     public async Task Metrics_CollectNativeHttpAndRuntimeMeasurementsWithoutOtlp()
     {
         var capture = new CaptureMetricNames();

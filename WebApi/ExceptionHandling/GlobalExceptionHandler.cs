@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
+using WebApi.Observability;
 
 namespace WebApi.ExceptionHandling
 {
@@ -24,9 +25,10 @@ namespace WebApi.ExceptionHandling
             Exception exception,
             CancellationToken cancellationToken)
         {
-            _logger.LogError(exception,
-                "An unexpected error occurred. RequestId: {RequestId}",
-                httpContext.TraceIdentifier);
+            // Override the raw RequestPath inherited from the ASP.NET Core logging scope.
+            _logger.LogError(
+                "Unhandled {ExceptionType} on {RequestPath} for request {RequestId}.",
+                exception.GetType().Name, LoggingConfiguration.GetRouteTemplate(httpContext), httpContext.TraceIdentifier);
 
             httpContext.Response.StatusCode = StatusCodes.Status500InternalServerError;
 

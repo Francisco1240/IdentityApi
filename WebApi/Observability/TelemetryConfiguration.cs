@@ -22,7 +22,18 @@ public static class TelemetryConfiguration
                     "deployment.environment.name", environment.EnvironmentName)]))
             .WithTracing(tracing =>
             {
-                tracing.AddAspNetCoreInstrumentation()
+                tracing.AddAspNetCoreInstrumentation(options =>
+                    {
+                        options.EnrichWithHttpResponse = (activity, response) =>
+                        {
+                            // A rejected route value can be sensitive. Keep the route template.
+                            if (response.StatusCode >= StatusCodes.Status400BadRequest)
+                            {
+                                activity.SetTag("url.path", null);
+                                activity.SetTag("url.query", null);
+                            }
+                        };
+                    })
                     .AddHttpClientInstrumentation()
                     // Npgsql already emits activities; no additional instrumentation package is needed.
                     .AddSource("Npgsql");

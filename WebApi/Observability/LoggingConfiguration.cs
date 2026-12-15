@@ -28,6 +28,14 @@ public static class LoggingConfiguration
         return services;
     }
 
+    internal static string GetRouteTemplate(HttpContext context)
+    {
+        // Exception handling can clear the selected endpoint. Never fall back to the raw path.
+        var endpoint = context.GetEndpoint()
+            ?? context.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerFeature>()?.Endpoint;
+        return (endpoint as RouteEndpoint)?.RoutePattern.RawText ?? "[unmatched]";
+    }
+
     public static IApplicationBuilder UseApplicationRequestLogging(this IApplicationBuilder app) =>
         app.UseSerilogRequestLogging(options =>
         {
@@ -37,26 +45,18 @@ public static class LoggingConfiguration
                 if (exception is not null || context.Response.StatusCode >= 500)
                     return LogEventLevel.Error;
 
-                var route = (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText;
                 return context.Response.StatusCode == StatusCodes.Status200OK &&
-                    route is "/health/live" or "/health/ready"
+                    GetRouteTemplate(context) is "/health/live" or "/health/ready"
                     ? LogEventLevel.Debug : LogEventLevel.Information;
             };
             options.EnrichDiagnosticContext = (diagnostic, context) =>
                 diagnostic.Set("RequestId", context.TraceIdentifier);
             options.GetMessageTemplateProperties = (context, _, elapsed, statusCode) =>
-            {
-                // Never log route values, query strings, or the raw path of unmatched requests.
-                var endpoint = context.GetEndpoint()
-                    ?? context.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerFeature>()?.Endpoint;
-                return
-                [
-                    new LogEventProperty("RequestMethod", new ScalarValue(context.Request.Method)),
-                    new LogEventProperty("RequestPath", new ScalarValue(
-                        (endpoint as RouteEndpoint)?.RoutePattern.RawText ?? "[unmatched]")),
-                    new LogEventProperty("StatusCode", new ScalarValue(statusCode)),
-                    new LogEventProperty("Elapsed", new ScalarValue(elapsed))
-                ];
-            };
+            [
+                new LogEventProperty("RequestMethod", new ScalarValue(context.Request.Method)),
+                new LogEventProperty("RequestPath", new ScalarValue(GetRouteTemplate(context))),
+                new LogEventProperty("StatusCode", new ScalarValue(statusCode)),
+                new LogEventProperty("Elapsed", new ScalarValue(elapsed))
+            ];
         });
 }

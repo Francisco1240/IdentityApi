@@ -36,14 +36,12 @@ namespace WebApi.Abstractions
             IActionResult ClientError(int status, string title)
             {
                 var errors = (result as IValidationResult)?.Errors;
-                return StatusCode(status, new ProblemDetails
-                {
-                    Title = title,
-                    Type = result.Error.Code,
-                    Detail = result.Error.Message,
-                    Status = status,
-                    Extensions = { ["errors"] = errors }
-                });
+                return Problem(
+                    statusCode: status,
+                    title: title,
+                    type: result.Error.Code,
+                    detail: result.Error.Message,
+                    extensions: new Dictionary<string, object?> { ["errors"] = errors });
             }
         }
     }
