@@ -1,14 +1,22 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Application.Abstractions.Email;
 using Application.Abstractions.Identity;
+using Application.Users.ConfirmEmail;
 using Application.Users.RegisterUser;
 using Domain.Shared;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using OpenTelemetry.Trace;
+using Persistence.Identity;
 using Serilog.Formatting.Compact;
 using Swashbuckle.AspNetCore.Swagger;
 using WebApi.Contracts.Users;
@@ -18,6 +26,7 @@ namespace WebApi.IntegrationTests;
 public sealed class UsersControllerTests
 {
     private const string Route = "/api/users/register";
+    private const string ConfirmationRoute = "/api/users/confirm-email";
     private const string Email = "private@example.test";
     private const string Password = "  synthetic password 🔒  ";
     private static CancellationToken Cancellation => TestContext.Current.CancellationToken;
@@ -39,13 +48,8 @@ public sealed class UsersControllerTests
         foreach (var outcome in new[] { Error.None, RegistrationErrors.AccountAlreadyExists, RegistrationErrors.Failed })
         {
             registration.Outcome = outcome;
-            var traceId = ActivityTraceId.CreateRandom();
-            using var request = new HttpRequestMessage(HttpMethod.Post, Route)
-            {
-                Content = JsonContent.Create(new { email = $" {Email} ", password = Password })
-            };
-            request.Headers.Add("traceparent", $"00-{traceId}-0123456789abcdef-01");
-            using var response = await client.SendAsync(request, Cancellation);
+            var payload = new { email = $" {Email} ", password = Password };
+            using var response = await PostWithTrace(client, Route, payload, traces, registration.Id);
             var body = await response.Content.ReadAsStringAsync(Cancellation);
             Assert.True(response.Headers.CacheControl?.NoStore);
             if (outcome == RegistrationErrors.Failed)
@@ -61,21 +65,12 @@ public sealed class UsersControllerTests
                 Assert.Null(response.Headers.Location);
                 Assert.Null(response.Content.Headers.ContentType);
             }
-
-            var span = Assert.Single(traces.Activities, a => a.TraceId == traceId && a.Kind == ActivityKind.Server);
-            var telemetry = string.Join(" ", span.DisplayName, span.StatusDescription, string.Join(" ", span.TagObjects),
-                string.Join(" ", span.Events.Select(e => e.Name + string.Join(" ", e.Tags))));
-            AssertSafe(body + response.Headers + response.Content.Headers + telemetry, registration.Id);
         }
 
         Assert.Equal(3, registration.Calls);
         Assert.True(registration.ReceivedExpectedCredentials);
         Assert.Equal(registration.Id, Assert.Single(registration.Deliveries));
-        using var logs = new StringWriter();
-        var formatter = new CompactJsonFormatter();
-        foreach (var entry in original.Sink.Events)
-            formatter.Format(entry, logs);
-        AssertSafe(logs.ToString(), registration.Id);
+        AssertSafe(FormatLogs(original), registration.Id);
     }
 
     [Fact]
@@ -132,6 +127,90 @@ public sealed class UsersControllerTests
         Assert.Equal(nameof(RegisterUserRequest), request.ToString());
     }
 
+    [Fact]
+    public async Task ConfirmEmail_ValidLinkReturnsEmpty204TwiceWithoutExposingTheLink()
+    {
+        var traces = new CaptureActivities();
+        await using var factory = new ApiFactory();
+        await using var host = ConfirmationHost(factory, traces);
+        using var client = host.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
+        using var scope = host.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var account = scope.ServiceProvider.GetRequiredService<ApplicationUser>();
+        var token = await users.GenerateEmailConfirmationTokenAsync(account);
+        var code = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(token));
+        var payload = new { userId = account.Id, code };
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var response = await PostWithTrace(client, ConfirmationRoute, payload, traces, account.Id, code, token);
+            Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            Assert.Empty(await response.Content.ReadAsByteArrayAsync(Cancellation));
+            Assert.True(account.EmailConfirmed);
+        }
+
+        AssertSafe(FormatLogs(factory), account.Id, code, token);
+    }
+
+    [Fact]
+    public async Task ConfirmEmail_InvalidWrongUserUnknownAndExpiredLinks_ReturnTheSameProblem()
+    {
+        await using var factory = new ApiFactory();
+        var traces = new CaptureActivities();
+        await using var host = ConfirmationHost(factory, traces);
+        using var client = host.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
+        using var scope = host.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var account = scope.ServiceProvider.GetRequiredService<ApplicationUser>();
+        var token = await users.GenerateEmailConfirmationTokenAsync(account);
+        var code = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(token));
+        var other = new ApplicationUser { SecurityStamp = Guid.NewGuid().ToString() };
+        var wrongToken = await users.GenerateEmailConfirmationTokenAsync(other);
+        var wrongCode = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(wrongToken));
+
+        async Task<JsonObject> InvalidLink(Guid userId, string value)
+        {
+            using var response = await PostWithTrace(client, ConfirmationRoute, new { userId, code = value },
+                traces, userId, value, token, wrongToken);
+            await AssertErrors(response, EmailConfirmationErrors.InvalidCode);
+            Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+            var body = await response.Content.ReadAsStringAsync(Cancellation);
+            var problem = JsonNode.Parse(body)!.AsObject();
+            Assert.True(problem.Remove("traceId"));
+            return problem;
+        }
+
+        var expected = await InvalidLink(account.Id, "malformed!");
+        Assert.True(JsonNode.DeepEquals(expected, await InvalidLink(other.Id, code)));
+        Assert.True(JsonNode.DeepEquals(expected, await InvalidLink(account.Id, wrongCode)));
+        scope.ServiceProvider.GetRequiredService<IOptions<DataProtectionTokenProviderOptions>>()
+            .Value.TokenLifespan = TimeSpan.FromMinutes(-1);
+        Assert.True(JsonNode.DeepEquals(expected, await InvalidLink(account.Id, code)));
+        Assert.False(account.EmailConfirmed);
+        AssertSafe(FormatLogs(factory), account.Id, code, token, wrongCode, wrongToken);
+    }
+
+    [Fact]
+    public async Task ConfirmEmail_OpenApiDescribesWriteOnlyBodyAndEmptySuccess()
+    {
+        await using var factory = new ApiFactory();
+        var document = factory.Services.GetRequiredService<ISwaggerProvider>().GetSwagger("v1");
+        var operation = document.Paths[ConfirmationRoute].Operations![HttpMethod.Post];
+        var schema = operation.RequestBody!.Content!["application/json"].Schema!;
+        Assert.Equal(new[] { "code", "userId" }, schema.Required!.Order());
+        Assert.True(schema.Properties!["userId"].WriteOnly);
+        Assert.Equal("uuid", schema.Properties["userId"].Format);
+        Assert.True(schema.Properties["code"].WriteOnly);
+        Assert.Equal(4096, schema.Properties["code"].MaxLength);
+        Assert.Equal(new[] { "204", "400", "415", "500" }, operation.Responses!.Keys.Order());
+        Assert.True(operation.Responses["204"].Content is null or { Count: 0 });
+
+        var request = new ConfirmEmailRequest { UserId = Guid.NewGuid(), Code = "private-code" };
+        Assert.Equal("{}", JsonSerializer.Serialize(request));
+        Assert.Equal(nameof(ConfirmEmailRequest), request.ToString());
+    }
+
     private static async Task AssertErrors(HttpResponseMessage response, params Error[] expected)
     {
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
@@ -142,8 +221,51 @@ public sealed class UsersControllerTests
         Assert.Equal(expected.Select(e => e.Code), errors.Select(e => e.GetProperty("code").GetString()));
     }
 
-    private static void AssertSafe(string text, Guid id)
+    private static WebApplicationFactory<Program> ConfirmationHost(
+        ApiFactory factory, CaptureActivities traces) =>
+        factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            EmailConfirmationServiceTests.UseControlledManager(services);
+            // Share the account across requests, keeping the manager and context scoped.
+            services.AddSingleton(new ApplicationUser { Email = Email, SecurityStamp = Guid.NewGuid().ToString() });
+            services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(traces));
+        }));
+
+    private static async Task<HttpResponseMessage> PostWithTrace(HttpClient client, string route, object payload,
+        CaptureActivities traces, Guid id, params string[] sensitiveValues)
     {
+        var traceId = ActivityTraceId.CreateRandom();
+        using var request = new HttpRequestMessage(HttpMethod.Post, route) { Content = JsonContent.Create(payload) };
+        request.Headers.Add("traceparent", $"00-{traceId}-0123456789abcdef-01");
+        var response = await client.SendAsync(request, Cancellation);
+
+        // TestServer can complete the response before OpenTelemetry publishes the finished span.
+        bool Matches(Activity activity) => activity.TraceId == traceId && activity.Kind == ActivityKind.Server;
+        for (var i = 0; i < 100 && !traces.Activities.Any(Matches); i++)
+            await Task.Delay(10, Cancellation);
+
+        var span = Assert.Single(traces.Activities, Matches);
+        var telemetry = string.Join(" ", span.DisplayName, span.StatusDescription, string.Join(" ", span.TagObjects),
+            string.Join(" ", span.Events.Select(e => e.Name + string.Join(" ", e.Tags))));
+        var body = await response.Content.ReadAsStringAsync(Cancellation);
+        AssertSafe(body + response.Headers + response.Content.Headers + telemetry, id, sensitiveValues);
+        return response;
+    }
+
+    private static string FormatLogs(ApiFactory factory)
+    {
+        using var logs = new StringWriter();
+        var formatter = new CompactJsonFormatter();
+        Assert.NotEmpty(factory.Sink.Events);
+        foreach (var entry in factory.Sink.Events)
+            formatter.Format(entry, logs);
+        return logs.ToString();
+    }
+
+    private static void AssertSafe(string text, Guid id, params string[] sensitiveValues)
+    {
+        foreach (var value in sensitiveValues)
+            Assert.False(text.Contains(value, StringComparison.Ordinal));
         foreach (var marker in new[] { Email, "synthetic password", id.ToString(), RegistrationErrors.AccountAlreadyExists.Code })
             Assert.False(text.Contains(marker, StringComparison.OrdinalIgnoreCase));
     }

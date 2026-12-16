@@ -174,8 +174,13 @@ public sealed class EmailConfirmationServiceTests
         Assert.False(db.ChangeTracker.HasChanges());
     }
 
-    private static void UseControlledManager(IServiceCollection services)
+    internal static void UseControlledManager(IServiceCollection services)
     {
+        services.AddScoped(_ => new ApplicationUser
+        {
+            Email = "user@example.test",
+            SecurityStamp = Guid.NewGuid().ToString()
+        });
         services.AddScoped<ControlledManager>();
         services.AddScoped<UserManager<ApplicationUser>>(sp => sp.GetRequiredService<ControlledManager>());
     }
@@ -186,14 +191,10 @@ public sealed class EmailConfirmationServiceTests
         IPasswordHasher<ApplicationUser> hasher, IEnumerable<IUserValidator<ApplicationUser>> validators,
         IEnumerable<IPasswordValidator<ApplicationUser>> passwords, ILookupNormalizer normalizer,
         IdentityErrorDescriber errors, IServiceProvider provider, ILogger<UserManager<ApplicationUser>> logger,
-        ApplicationDbContext db)
+        ApplicationDbContext db, ApplicationUser account)
         : UserManager<ApplicationUser>(store, options, hasher, validators, passwords, normalizer, errors, provider, logger)
     {
-        public ApplicationUser Account { get; } = new()
-        {
-            Email = "user@example.test",
-            SecurityStamp = Guid.NewGuid().ToString()
-        };
+        public ApplicationUser Account { get; } = account;
 
         public int Writes { get; private set; }
         public Exception? WriteException { get; set; }

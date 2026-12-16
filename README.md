@@ -26,7 +26,7 @@ Passwords must contain 15 to 128 Unicode scalar values (code points, not UTF-16 
 
 **Pending before production — common and compromised passwords.** Add a second `IPasswordValidator<ApplicationUser>` that compares the full password against a maintained blocklist during registration and password changes. Document the source, license and refresh process. Include breached passwords and at least 3,000 frequent values compatible with the length policy. Preserve the native hasher and avoid logging passwords or hashes. This check is not implemented. See [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html#passwordver) and [OWASP ASVS 6.2.4 and 6.2.12](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x15-V6-Authentication.md).
 
-WebApi retains controller infrastructure, ApiController error mapping, ProblemDetails, exception handling, Swagger, Serilog, OpenTelemetry and health checks. Registration is the only business HTTP endpoint. Swagger is available in Development, with no sample CRUD operations.
+WebApi retains controller infrastructure, ApiController error mapping, ProblemDetails, exception handling, Swagger, Serilog, OpenTelemetry and health checks. Registration and email confirmation are exposed through UsersController. Swagger is available in Development, with no sample CRUD operations.
 
 RequireUniqueEmail is enabled. Identity validates Email and checks its normalized value; PostgreSQL enforces uniqueness through EmailIndex after the new migration is applied. AllowedUserNameCharacters is empty to disable the default ASCII whitelist, which otherwise rejects valid email characters such as apostrophes and international characters. The native user validator still rejects blank usernames and validates email; this does not enforce UserName = Email or verify mailbox ownership. The RegisterUser use case sets UserName = Email.
 
@@ -57,7 +57,13 @@ Responses use `Cache-Control: no-store`. The controller dispatches the command w
 
 Persistence uses the ASP.NET Core shared framework and registers Identity's default token providers. `UserManager` can generate and validate email confirmation tokens with the native Data Protection provider. Its default lifetime is 24 hours. Tokens are bound to the user ID, purpose and security stamp. Rotating the stamp invalidates existing tokens. Generating another token does not revoke earlier ones. Identity persists the confirmation flag in the existing `EmailConfirmed` column without storing individual confirmation tokens.
 
-`SignIn.RequireConfirmedEmail` is enabled for future sign-in checks. A future sign-in implementation must enforce the policy. Authentication, email confirmation and resend have no HTTP endpoints yet.
+`SignIn.RequireConfirmedEmail` is enabled for future sign-in checks. A future sign-in implementation must enforce the policy. Authentication and resend have no HTTP endpoints yet.
+
+### POST /api/users/confirm-email
+
+The frontend reads `userId` (UUID) and `code` from the confirmation link fragment and sends both unchanged in a JSON body over HTTPS. Both fields are write-only in OpenAPI. Keep them out of API URLs, logs and analytics.
+
+A valid link returns an empty 204, including repeated confirmations while the token remains valid. Malformed, expired and wrong-user codes and unknown accounts return the same 400 ProblemDetails with `EmailConfirmation.InvalidCode`. JSON binding errors receive a sanitized 400. Unsupported media types return 415 and internal failures return a generic 500. Responses use `Cache-Control: no-store`.
 
 Mediator dispatches `ConfirmEmailCommand` with the user ID and a code containing the UTF-8 bytes of the native token encoded as unpadded Base64Url. The handler delegates to the scoped `IEmailConfirmationService` in Persistence and returns a non-generic `Result`. The adapter limits the encoded input to 4,096 characters and requires canonical encoding. Missing accounts, malformed codes and invalid or expired tokens produce the same validation error, `EmailConfirmation.InvalidCode`. Never log the command payload, code or decoded token.
 
@@ -215,7 +221,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 116 cases:
+The Docker-free suite has 119 cases:
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
@@ -224,6 +230,7 @@ The Docker-free suite has 116 cases:
 | ResendEmailConfirmation handler | 7 | Validation before lookup, trimmed Unicode email, uniform results, failure tracing, caller cancellation and command privacy |
 | HTTP logging | 12 | Safe route templates, sanitized binding errors, payload/query exclusion, generic errors and fallback, correlation, host isolation, levels, properties and scopes |
 | HTTP registration | 4 | Uniform 204, validation order, sanitized failures, cache policy, credential privacy and OpenAPI |
+| HTTP email confirmation | 3 | Repeatable 204, uniform invalid-link errors, cache policy, token privacy and OpenAPI |
 | HTTP error mapping | 9 | Five client error mappings, multiple validation errors, sanitized server failures, trace correlation and log checks |
 | Health checks | 7 | Liveness independence, readiness and native 503 responses, logging levels and correlation |
 | HTTP telemetry | 3 | Incoming context propagation, Serilog correlation, HTTP error span privacy, native HTTP/runtime metrics |
@@ -237,7 +244,11 @@ The Docker-free suite has 116 cases:
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
-**All 145 tests passed in Release**, including 116 Docker-free cases and 29 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
+**All 148 tests passed in Release**, including 119 Docker-free cases and 29 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
+
+Separate Kestrel, PostgreSQL and Mailpit checks used the link delivered after registration to confirm the account. The first POST persisted `EmailConfirmed`. Repeating it returned 204 without changing PostgreSQL `xmin` or `ConcurrencyStamp`. Invalid, expired and wrong-user codes and unknown accounts produced identical 400 responses except for `traceId`. All eight registration and confirmation responses included `Cache-Control: no-store`. No sensitive values were found in the captured responses, logs or traces.
+
+The HTTP tests wait briefly for OpenTelemetry to publish the completed server span, then require exactly one match for the request trace ID. All three tests using this check passed five consecutive runs.
 
 Separate HTTP checks with Kestrel, PostgreSQL and Mailpit verified that registration created one unconfirmed account and delivered one valid confirmation link. A case-insensitive duplicate returned the same empty 204 without another message. When SMTP was unavailable, the account remained persisted and the response was still 204. Empty, 14-character and 129-character passwords produced identical 400 responses before and after account creation, except for `traceId`. All nine registration responses included `Cache-Control: no-store`.
 
@@ -305,7 +316,9 @@ Registration waits for one delivery attempt, so SMTP latency affects response ti
 
 **Account enumeration and abuse.** New registrations wait for SMTP while duplicates skip delivery. Local resend checks also showed longer response times for pending accounts than for missing or confirmed accounts. These timing differences can reveal account state even when responses are identical. Before public exposure, measure and mitigate timing differences under realistic load and limit requests by source and normalized recipient regardless of account state. Resend cooldowns, delivery quotas and abuse monitoring without raw addresses are still pending.
 
-The frontend must handle the confirmation fragment over HTTPS and keep it out of analytics and logs. Delivery failure flags require an active trace. Verify telemetry redaction and monitoring in the deployed environment. Local checks did not include an external OTLP collector.
+**Confirmation links.** The frontend is still pending. Serve it over HTTPS and remove the fragment from browser history after reading it. Keep the link and request body out of analytics, proxy logs and traces. A valid link remains reusable until expiration or invalidation. Before public exposure, limit confirmation attempts and measure timing differences between invalid links and missing accounts.
+
+Delivery failure flags require an active trace. Verify telemetry redaction and monitoring in the deployed environment. Local checks did not include an external OTLP collector.
 
 `/health/live` checks only process availability. `/health/ready` reuses ApplicationDbContext connectivity and returns native Healthy/Unhealthy text with 200/503. Neither endpoint checks business behavior or pending migrations. Development migrations run before the endpoints become available. No custom retry policy, health publisher, container-level API healthcheck or automatic restart mechanism is configured.
 

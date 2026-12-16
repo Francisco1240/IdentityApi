@@ -77,6 +77,23 @@ try
                 }
             }
         });
+        options.MapType<ConfirmEmailRequest>(() => new OpenApiSchema
+        {
+            Type = JsonSchemaType.Object,
+            Required = new HashSet<string> { "userId", "code" },
+            Properties = new Dictionary<string, IOpenApiSchema>
+            {
+                ["userId"] = new OpenApiSchema
+                {
+                    Type = JsonSchemaType.String, Format = "uuid", WriteOnly = true
+                },
+                ["code"] = new OpenApiSchema
+                {
+                    Type = JsonSchemaType.String, WriteOnly = true, MaxLength = 4096,
+                    Description = "Unpadded Base64Url code from the confirmation link fragment. Send it only in the JSON body."
+                }
+            }
+        });
     });
 
     await using var app = builder.Build();

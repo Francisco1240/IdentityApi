@@ -1,3 +1,4 @@
+using Application.Users.ConfirmEmail;
 using Application.Users.RegisterUser;
 using Mediator;
 using Microsoft.AspNetCore.Mvc;
@@ -7,17 +8,17 @@ using WebApi.Contracts.Users;
 namespace WebApi.Controllers;
 
 [Route("api/users")]
+// Apply no-store before MVC can short-circuit with a binding or media type error.
+[ResponseCache(NoStore = true, Location = ResponseCacheLocation.None, Order = int.MinValue)]
+[ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest, "application/problem+json")]
+[ProducesResponseType<ProblemDetails>(StatusCodes.Status415UnsupportedMediaType, "application/problem+json")]
+[ProducesResponseType<ProblemDetails>(StatusCodes.Status500InternalServerError, "application/problem+json")]
 public sealed class UsersController(ISender sender) : ApiController(sender)
 {
     [HttpPost("register")]
-    // Apply no-store before MVC can short-circuit with a binding or media type error.
-    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None, Order = int.MinValue)]
     [EndpointSummary("Register a user")]
     [EndpointDescription("Valid requests for new and existing accounts return 204. This does not guarantee email delivery.")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
-    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest, "application/problem+json")]
-    [ProducesResponseType<ProblemDetails>(StatusCodes.Status415UnsupportedMediaType, "application/problem+json")]
-    [ProducesResponseType<ProblemDetails>(StatusCodes.Status500InternalServerError, "application/problem+json")]
     public async Task<IActionResult> Register([FromBody] RegisterUserRequest request, CancellationToken cancellationToken)
     {
         var command = new RegisterUserCommand(request.Email, request.Password);
@@ -29,5 +30,17 @@ public sealed class UsersController(ISender sender) : ApiController(sender)
         }
 
         return HandleFailure(result);
+    }
+
+    [HttpPost("confirm-email")]
+    [EndpointSummary("Confirm an email address")]
+    [EndpointDescription("A valid link returns 204, including on repeat requests. Invalid or expired links return 400.")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    public async Task<IActionResult> ConfirmEmail([FromBody] ConfirmEmailRequest request, CancellationToken cancellationToken)
+    {
+        var command = new ConfirmEmailCommand(request.UserId, request.Code);
+        var result = await Sender.Send(command, cancellationToken);
+
+        return result.IsSuccess ? NoContent() : HandleFailure(result);
     }
 }
