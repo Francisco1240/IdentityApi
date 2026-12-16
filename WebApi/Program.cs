@@ -5,8 +5,10 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.OpenApi;
 using Persistence;
 using Serilog;
+using WebApi.Contracts.Users;
 using WebApi.Email;
 using WebApi.ExceptionHandling;
 using WebApi.Observability;
@@ -53,7 +55,29 @@ try
     builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
     builder.Services.AddProblemDetails();
     builder.Services.AddEndpointsApiExplorer();
-    builder.Services.AddSwaggerGen();
+    builder.Services.AddSwaggerGen(options =>
+    {
+        // Describe input constraints without adding MVC validators ahead of the command.
+        options.MapType<RegisterUserRequest>(() => new OpenApiSchema
+        {
+            Type = JsonSchemaType.Object,
+            Required = new HashSet<string> { "email", "password" },
+            Properties = new Dictionary<string, IOpenApiSchema>
+            {
+                ["email"] = new OpenApiSchema
+                {
+                    Type = JsonSchemaType.String, Format = "email", WriteOnly = true,
+                    Description = "Up to 256 UTF-16 code units after trimming."
+                },
+                ["password"] = new OpenApiSchema
+                {
+                    Type = JsonSchemaType.String, Format = "password", WriteOnly = true,
+                    MinLength = 15, MaxLength = 128,
+                    Description = "Unicode characters, including spaces. Whitespace is preserved."
+                }
+            }
+        });
+    });
 
     await using var app = builder.Build();
 

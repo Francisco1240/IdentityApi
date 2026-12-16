@@ -1,0 +1,176 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Application.Abstractions.Email;
+using Application.Abstractions.Identity;
+using Application.Users.RegisterUser;
+using Domain.Shared;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using OpenTelemetry.Trace;
+using Serilog.Formatting.Compact;
+using Swashbuckle.AspNetCore.Swagger;
+using WebApi.Contracts.Users;
+
+namespace WebApi.IntegrationTests;
+
+public sealed class UsersControllerTests
+{
+    private const string Route = "/api/users/register";
+    private const string Email = "private@example.test";
+    private const string Password = "  synthetic password 🔒  ";
+    private static CancellationToken Cancellation => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task RegistrationAndDuplicate_ReturnEmpty204WithoutExposingCredentialsOrUserId()
+    {
+        var registration = new RegistrationStub();
+        var traces = new CaptureActivities();
+        await using var original = new ApiFactory();
+        await using var host = original.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.AddSingleton<IUserRegistrationService>(registration);
+            services.AddSingleton<IConfirmationEmailDelivery>(registration);
+            services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(traces));
+        }));
+        using var client = host.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
+
+        foreach (var outcome in new[] { Error.None, RegistrationErrors.AccountAlreadyExists, RegistrationErrors.Failed })
+        {
+            registration.Outcome = outcome;
+            var traceId = ActivityTraceId.CreateRandom();
+            using var request = new HttpRequestMessage(HttpMethod.Post, Route)
+            {
+                Content = JsonContent.Create(new { email = $" {Email} ", password = Password })
+            };
+            request.Headers.Add("traceparent", $"00-{traceId}-0123456789abcdef-01");
+            using var response = await client.SendAsync(request, Cancellation);
+            var body = await response.Content.ReadAsStringAsync(Cancellation);
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            if (outcome == RegistrationErrors.Failed)
+            {
+                Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+                Assert.DoesNotContain(RegistrationErrors.Failed.Code, body);
+                Assert.Contains("An unexpected error occurred.", body);
+            }
+            else
+            {
+                Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+                Assert.Empty(body);
+                Assert.Null(response.Headers.Location);
+                Assert.Null(response.Content.Headers.ContentType);
+            }
+
+            var span = Assert.Single(traces.Activities, a => a.TraceId == traceId && a.Kind == ActivityKind.Server);
+            var telemetry = string.Join(" ", span.DisplayName, span.StatusDescription, string.Join(" ", span.TagObjects),
+                string.Join(" ", span.Events.Select(e => e.Name + string.Join(" ", e.Tags))));
+            AssertSafe(body + response.Headers + response.Content.Headers + telemetry, registration.Id);
+        }
+
+        Assert.Equal(3, registration.Calls);
+        Assert.True(registration.ReceivedExpectedCredentials);
+        Assert.Equal(registration.Id, Assert.Single(registration.Deliveries));
+        using var logs = new StringWriter();
+        var formatter = new CompactJsonFormatter();
+        foreach (var entry in original.Sink.Events)
+            formatter.Format(entry, logs);
+        AssertSafe(logs.ToString(), registration.Id);
+    }
+
+    [Fact]
+    public async Task InvalidRegistration_PreservesOrderedErrorsAndValidatesPasswordBeforeStoreAccess()
+    {
+        await using var factory = new ApiFactory();
+        using var client = factory.CreateHttpsClient();
+        // The real Identity manager has no reachable database in this host.
+        using var empty = await client.PostAsJsonAsync(Route, new { }, Cancellation);
+        await AssertErrors(empty, RegistrationErrors.EmailRequired, RegistrationErrors.PasswordRequired);
+        using var weak = await client.PostAsJsonAsync(Route, new { email = Email, password = "short" }, Cancellation);
+        await AssertErrors(weak, RegistrationErrors.PasswordTooShort);
+    }
+
+    [Fact]
+    public async Task BindingAndMediaTypeErrors_AreSanitizedAndNotCached()
+    {
+        await using var factory = new ApiFactory();
+        using var client = factory.CreateHttpsClient();
+        using var invalid = await client.PostAsJsonAsync(Route, new { email = Email, password = new[] { Password } }, Cancellation);
+        using var text = await client.PostAsync(Route, new StringContent(Password), Cancellation);
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, text.StatusCode);
+        foreach (var response in new[] { invalid, text })
+        {
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+            var body = await response.Content.ReadAsStringAsync(Cancellation);
+            Assert.DoesNotContain(Email, body);
+            Assert.DoesNotContain("synthetic password", body);
+        }
+    }
+
+    [Fact]
+    public async Task OpenApi_DescribesWriteOnlyInputAndEmptySuccess()
+    {
+        await using var factory = new ApiFactory();
+        var document = factory.Services.GetRequiredService<ISwaggerProvider>().GetSwagger("v1");
+        var operation = document.Paths[Route].Operations![HttpMethod.Post];
+        Assert.False(string.IsNullOrWhiteSpace(operation.Summary));
+        var schema = operation.RequestBody!.Content!["application/json"].Schema!;
+        Assert.Equal(new[] { "email", "password" }, schema.Required!.Order());
+        Assert.True(schema.Properties!["email"].WriteOnly);
+        var password = schema.Properties["password"];
+        Assert.True(password.WriteOnly);
+        Assert.Equal("password", password.Format);
+        Assert.Equal(15, password.MinLength);
+        Assert.Equal(128, password.MaxLength);
+        Assert.Equal(new[] { "204", "400", "415", "500" }, operation.Responses!.Keys.Order());
+        Assert.True(operation.Responses["204"].Content is null or { Count: 0 });
+
+        var request = new RegisterUserRequest { Email = Email, Password = Password };
+        Assert.Equal("{}", JsonSerializer.Serialize(request));
+        Assert.Equal(nameof(RegisterUserRequest), request.ToString());
+    }
+
+    private static async Task AssertErrors(HttpResponseMessage response, params Error[] expected)
+    {
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Cancellation));
+        Assert.Equal("ValidationError", body.RootElement.GetProperty("type").GetString());
+        var errors = body.RootElement.GetProperty("errors").EnumerateArray();
+        Assert.Equal(expected.Select(e => e.Code), errors.Select(e => e.GetProperty("code").GetString()));
+    }
+
+    private static void AssertSafe(string text, Guid id)
+    {
+        foreach (var marker in new[] { Email, "synthetic password", id.ToString(), RegistrationErrors.AccountAlreadyExists.Code })
+            Assert.False(text.Contains(marker, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private sealed class RegistrationStub : IUserRegistrationService, IConfirmationEmailDelivery
+    {
+        public Guid Id { get; } = Guid.NewGuid();
+        public Error Outcome { get; set; } = Error.None;
+        public int Calls { get; private set; }
+        public bool ReceivedExpectedCredentials { get; private set; } = true;
+        public List<Guid> Deliveries { get; } = [];
+
+        public Task<Result<RegisterUserResponse>> RegisterAsync(string email, string password, CancellationToken token)
+        {
+            Calls++;
+            ReceivedExpectedCredentials &= email == Email && password == Password;
+            return Task.FromResult(Outcome == Error.None
+                ? Result.Success(new RegisterUserResponse(Id))
+                : Result.Failure<RegisterUserResponse>(Outcome));
+        }
+
+        public Task<Result> SendByIdAsync(Guid userId, CancellationToken token)
+        {
+            Deliveries.Add(userId);
+            return Task.FromResult(Result.Failure(ConfirmationEmailErrors.DeliveryFailed));
+        }
+
+        public Task<Result> ResendAsync(string email, CancellationToken token) => throw new NotSupportedException();
+    }
+}

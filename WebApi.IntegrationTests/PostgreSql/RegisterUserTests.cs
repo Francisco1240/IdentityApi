@@ -1,3 +1,6 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
 using Application.Abstractions.Email;
 using Application.Users.ConfirmEmail;
 using Application.Users.RegisterUser;
@@ -16,6 +19,51 @@ namespace WebApi.IntegrationTests.PostgreSql;
 public sealed class RegisterUserTests(PostgreSqlFixture fixture)
 {
     private const string Password = "  synthetic registration phrase  ";
+
+    [Fact]
+    public async Task HttpRegistration_ValidatesPasswordRegardlessOfAccountExistenceAndHidesDuplicates()
+    {
+        using var client = fixture.CreateClient();
+        using var scope = fixture.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var email = $"http-{Guid.NewGuid():N}@example.test";
+        var cancellation = TestContext.Current.CancellationToken;
+
+        async Task CheckPasswordErrorAsync()
+        {
+            using var response = await client.PostAsJsonAsync("/api/users/register", new { email, password = "short" }, cancellation);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellation));
+            var error = Assert.Single(body.RootElement.GetProperty("errors").EnumerateArray());
+            Assert.Equal(RegistrationErrors.PasswordTooShort.Code, error.GetProperty("code").GetString());
+            Assert.Equal(RegistrationErrors.PasswordTooShort.Message, error.GetProperty("message").GetString());
+        }
+
+        async Task RegisterAsync(string address)
+        {
+            using var response = await client.PostAsJsonAsync("/api/users/register",
+                new { email = address, password = Password }, cancellation);
+            Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+            Assert.Empty(await response.Content.ReadAsByteArrayAsync(cancellation));
+        }
+
+        try
+        {
+            await CheckPasswordErrorAsync();
+            Assert.False(await db.Users.AnyAsync(u => u.Email == email, cancellation));
+            await RegisterAsync(email);
+            await CheckPasswordErrorAsync();
+            await RegisterAsync(email.ToUpperInvariant());
+
+            var saved = await db.Users.AsNoTracking().SingleAsync(u => u.Email == email, cancellation);
+            Assert.False(saved.EmailConfirmed);
+            AssertLogsExclude(email, email.ToUpperInvariant(), Password.Trim(), saved.PasswordHash!);
+        }
+        finally
+        {
+            await db.Users.Where(u => u.Email == email).ExecuteDeleteAsync(cancellation);
+        }
+    }
 
     [Fact]
     public async Task MediatorRegistration_PersistsAccountRejectsDuplicateAndConfirmsWithDeliveredCode()

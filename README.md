@@ -22,17 +22,17 @@ Domain retains Result, Error, ErrorType and validation results. Application reta
 
 Persistence owns ApplicationUser and ApplicationRole, both with Guid identifiers generated on construction. ApplicationDbContext inherits IdentityDbContext<ApplicationUser, ApplicationRole, Guid>, calls the base model configuration first, and retains assembly configuration scanning. AddPersistence registers AddIdentityCore, AddRoles and AddEntityFrameworkStores with the policies described below. Microsoft.AspNetCore.Identity.EntityFrameworkCore 10.0.16 is referenced directly only by Persistence. Domain and Application remain independent of Identity, EF Core and Npgsql types. Persistence implements the Application-owned contract through its new inward project reference.
 
-Passwords must contain 15 to 128 Unicode scalar values (code points, not UTF-16 units or grapheme clusters). A single length validator replaces the default validator, with no digit, case, symbol or distinct-character requirements. Spaces (including all-space input) and Unicode are accepted without trimming, normalization or truncation. Identity retains its native PasswordHasher and hash verification. No custom lockout or authorization policy is configured. There are no seeded accounts, extra profile fields, SignInManager registration, cookies, JWT or Identity endpoints. The sample repositories, IRepository, IUnitOfWork, UnitOfWork and Scrutor scanning remain removed. Future identity operations should introduce only the application contracts they actually need, without exposing framework managers or IdentityResult to the inner layers.
+Passwords must contain 15 to 128 Unicode scalar values (code points, not UTF-16 units or grapheme clusters). A single length validator replaces the default validator, with no digit, case, symbol or distinct-character requirements. Spaces (including all-space input) and Unicode are accepted without trimming, normalization or truncation. Identity retains its native PasswordHasher and hash verification. No custom lockout or authorization policy is configured. There are no seeded accounts, extra profile fields, SignInManager registration, cookies, JWT or built-in Identity endpoints. The sample repositories, IRepository, IUnitOfWork, UnitOfWork and Scrutor scanning remain removed. Future identity operations should introduce only the application contracts they actually need, without exposing framework managers or IdentityResult to the inner layers.
 
 **Pending before production — common and compromised passwords.** Add a second `IPasswordValidator<ApplicationUser>` that compares the full password against a maintained blocklist during registration and password changes. Document the source, license and refresh process. Include breached passwords and at least 3,000 frequent values compatible with the length policy. Preserve the native hasher and avoid logging passwords or hashes. This check is not implemented. See [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html#passwordver) and [OWASP ASVS 6.2.4 and 6.2.12](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x15-V6-Authentication.md).
 
-WebApi retains controller infrastructure, ApiController error mapping, ProblemDetails, exception handling, Swagger, Serilog, OpenTelemetry and health checks. There are no business HTTP endpoints. Swagger is available in Development, with no sample CRUD operations.
+WebApi retains controller infrastructure, ApiController error mapping, ProblemDetails, exception handling, Swagger, Serilog, OpenTelemetry and health checks. Registration is the only business HTTP endpoint. Swagger is available in Development, with no sample CRUD operations.
 
-RequireUniqueEmail is enabled. Identity validates Email and checks its normalized value; PostgreSQL enforces uniqueness through EmailIndex after the new migration is applied. AllowedUserNameCharacters is empty to disable the default ASCII whitelist, which otherwise rejects valid email characters such as apostrophes and international characters. The native user validator still rejects blank usernames and validates email; this does not enforce UserName = Email or verify mailbox ownership. The RegisterUser use case sets UserName = Email; no HTTP endpoint is introduced.
+RequireUniqueEmail is enabled. Identity validates Email and checks its normalized value; PostgreSQL enforces uniqueness through EmailIndex after the new migration is applied. AllowedUserNameCharacters is empty to disable the default ASCII whitelist, which otherwise rejects valid email characters such as apostrophes and international characters. The native user validator still rejects blank usernames and validates email; this does not enforce UserName = Email or verify mailbox ownership. The RegisterUser use case sets UserName = Email.
 
 ## RegisterUser application use case
 
-Application defines IUserRegistrationService, RegisterUserCommand, RegisterUserCommandHandler, RegisterUserResponse and RegistrationErrors. The scoped Persistence implementation calls UserManager.CreateAsync with Email and UserName set to the same trimmed email. The response contains only UserId. Registration leaves the email unconfirmed and does not assign roles, authenticate or expose an endpoint. Identity receives the unchanged password and handles validation, normalization and hashing.
+Application defines IUserRegistrationService, RegisterUserCommand, RegisterUserCommandHandler, RegisterUserResponse and RegistrationErrors. The scoped Persistence implementation calls UserManager.CreateAsync with Email and UserName set to the same trimmed email. The internal response contains only UserId. Registration leaves the email unconfirmed and does not assign roles or authenticate. Identity receives the unchanged password and handles validation, normalization and hashing.
 
 The handler validates required inputs and the email storage limit of 256 UTF-16 units. It preserves whitespace inside passwords, including all-space passwords allowed by the configured policy. It returns the adapter result unchanged, preserving ValidationResult error collections. RegisterUserCommand is a class with a safe ToString; Password is excluded from System.Text.Json serialization and debugger property expansion. Neither handler nor adapter logs inputs or Identity descriptions. Do not log commands using arbitrary reflection/destructuring, which can still access their properties.
 
@@ -40,13 +40,24 @@ The adapter maps recognized Identity error codes to fixed Application-owned mess
 
 Cancellation is checked before registration starts. UserManager.CreateAsync has no cancellation-token overload. Only after successful persistence does the handler await one delivery attempt by user ID. A caller disconnect cannot cancel that attempt. The delivery service enforces its existing 30-second budget. A delivery failure leaves the account in place and preserves the successful registration result. The handler records only a boolean failure flag on the current trace when available.
 
-This is an internal use case. ApiController.HandleFailure maps Registration.Failed to a generic HTTP 500 response. Before exposing registration publicly, define the account-enumeration response policy. Email confirmation runs as a separate command.
+### POST /api/users/register
+
+Send `application/json` with required string fields `email` and `password` over HTTPS. Both fields are write-only in OpenAPI. The DTO accepts JSON input and excludes both values from default JSON output and string formatting. Keep credentials out of URLs, request logging and telemetry.
+
+| HTTP | Meaning |
+| --- | --- |
+| 204 | Valid registration or duplicate account. The response has no body, user ID or Location header. A delivery failure after persistence also returns 204. |
+| 400 | Invalid JSON or input. Application validation preserves the ordered error list. |
+| 415 | Unsupported content type. |
+| 500 | Unexpected failure or `Registration.Failed`. The client receives generic ProblemDetails. |
+
+Responses use `Cache-Control: no-store`. The controller dispatches the command without checking account existence first. Password validation precedes duplicate detection. Only `Registration.AccountAlreadyExists` is mapped to the same 204 as a successful registration. Timing differences and the lack of abuse controls still require restricted access before public rollout.
 
 ## Email confirmation
 
 Persistence uses the ASP.NET Core shared framework and registers Identity's default token providers. `UserManager` can generate and validate email confirmation tokens with the native Data Protection provider. Its default lifetime is 24 hours. Tokens are bound to the user ID, purpose and security stamp. Rotating the stamp invalidates existing tokens. Generating another token does not revoke earlier ones. Identity persists the confirmation flag in the existing `EmailConfirmed` column without storing individual confirmation tokens.
 
-`SignIn.RequireConfirmedEmail` is enabled for future sign-in checks. A future sign-in implementation must enforce the policy. Authentication and public registration, confirmation and resend endpoints remain out of scope.
+`SignIn.RequireConfirmedEmail` is enabled for future sign-in checks. A future sign-in implementation must enforce the policy. Authentication, email confirmation and resend have no HTTP endpoints yet.
 
 Mediator dispatches `ConfirmEmailCommand` with the user ID and a code containing the UTF-8 bytes of the native token encoded as unpadded Base64Url. The handler delegates to the scoped `IEmailConfirmationService` in Persistence and returns a non-generic `Result`. The adapter limits the encoded input to 4,096 characters and requires canonical encoding. Missing accounts, malformed codes and invalid or expired tokens produce the same validation error, `EmailConfirmation.InvalidCode`. Never log the command payload, code or decoded token.
 
@@ -204,7 +215,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 112 cases:
+The Docker-free suite has 116 cases:
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
@@ -212,6 +223,7 @@ The Docker-free suite has 112 cases:
 | Application.UnitTests | 9 | Scoped ISender dispatch, input validation, delivery only after success, result preservation despite cancellation or delivery failure, and safe command formatting/serialization |
 | ResendEmailConfirmation handler | 7 | Validation before lookup, trimmed Unicode email, uniform results, failure tracing, caller cancellation and command privacy |
 | HTTP logging | 12 | Safe route templates, sanitized binding errors, payload/query exclusion, generic errors and fallback, correlation, host isolation, levels, properties and scopes |
+| HTTP registration | 4 | Uniform 204, validation order, sanitized failures, cache policy, credential privacy and OpenAPI |
 | HTTP error mapping | 9 | Five client error mappings, multiple validation errors, sanitized server failures, trace correlation and log checks |
 | Health checks | 7 | Liveness independence, readiness and native 503 responses, logging levels and correlation |
 | HTTP telemetry | 3 | Incoming context propagation, Serilog correlation, HTTP error span privacy, native HTTP/runtime metrics |
@@ -225,7 +237,9 @@ The Docker-free suite has 112 cases:
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
-**All 140 tests passed in Release**, including 112 Docker-free cases and 28 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
+**All 145 tests passed in Release**, including 116 Docker-free cases and 29 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
+
+Separate HTTP checks with Kestrel, PostgreSQL and Mailpit verified that registration created one unconfirmed account and delivered one valid confirmation link. A case-insensitive duplicate returned the same empty 204 without another message. When SMTP was unavailable, the account remained persisted and the response was still 204. Empty, 14-character and 129-character passwords produced identical 400 responses before and after account creation, except for `traceId`. All nine registration responses included `Cache-Control: no-store`.
 
 Separate PostgreSQL and Mailpit checks exercised registration and resend through Mediator. Both tokens remained valid after resend, and the original link confirmed the account. Missing and confirmed accounts generated no further messages. The result stayed uniform when SMTP was unavailable or either timeout elapsed. Caller cancellation propagated without setting the delivery failure flag. No sensitive values were detected in the captured local logs or traces.
 
@@ -235,7 +249,7 @@ Separate checks used the built API image and an isolated Mailpit instance with s
 
 Separate Compose validation confirmed that the API ran as UID 1654 with mode `0700` on the key directory and `0600` on the key file. After the API container was recreated with the same volume, the native provider accepted a previously issued token and rejected it after the security stamp changed.
 
-The 28 tests under `Category=PostgreSql` include 16 cases covering migrations, readiness recovery, telemetry, Identity stores, roles, password policies and email uniqueness. Five cases exercise RegisterUser through Mediator and the real PostgreSQL stores. They cover international email registration, confirmation using the code captured by a recording sender, duplicate detection, invalid inputs, concurrent registration and persistence after delivery failure. One case rotates the security stamp, rejects the old token and verifies a successful confirmation from a separate database scope. Three more exercise ConfirmEmail through Mediator, covering repeated requests, stamp changes across scopes, unknown accounts, wrong-user tokens and concurrent writes.
+The 29 tests under `Category=PostgreSql` include 16 cases covering migrations, readiness recovery, telemetry, Identity stores, roles, password policies and email uniqueness. One HTTP case checks registration and duplicate responses plus the same password error before and after account creation. Five cases exercise RegisterUser through Mediator and the real PostgreSQL stores. They cover international email registration, confirmation using the code captured by a recording sender, duplicate detection, invalid inputs, concurrent registration and persistence after delivery failure. One case rotates the security stamp, rejects the old token and verifies a successful confirmation from a separate database scope. Three more exercise ConfirmEmail through Mediator, covering repeated requests, stamp changes across scopes, unknown accounts, wrong-user tokens and concurrent writes.
 
 Three PostgreSQL delivery tests use a recording sender to verify the stored recipient, repeated token validity without writes, skipped deliveries, sanitized sender failures and cancellation. They dispatch resend through Mediator for pending, confirmed and missing accounts and simulate sender failure. A separate local check with a stalled SMTP server verified that the 30-second delivery budget included time spent waiting for PostgreSQL.
 
@@ -283,13 +297,13 @@ Incoming HTTP error spans omit `url.path` and `url.query` while retaining the ma
 
 ## Health and production limitations
 
-**HTTP diagnostics.** Local checks correlated error responses with Serilog and OpenTelemetry using TestServer. Before deployment, verify redaction across Kestrel, reverse proxies, other logging scopes and the OTLP collector. Check successful requests, outgoing calls and database traces separately. Restrict access to diagnostics and set retention limits.
+**HTTP diagnostics.** Local checks correlated error responses with Serilog and OpenTelemetry using TestServer. The Kestrel registration checks found no submitted credentials, confirmation tokens or user IDs in responses, captured logs or traces. Before deployment, verify redaction across the deployed host, reverse proxies, other logging scopes and the OTLP collector. Restrict access to diagnostics and set retention limits.
 
 **Email delivery.** Mailpit is for development only. Before deployment, verify the sending domain and test the chosen provider's TLS certificate chain, SMTPUTF8 support, delivery and bounce handling. SMTP acceptance alone cannot guarantee inbox delivery. A timeout after submitting a message can leave delivery uncertain. Retrying blindly can send duplicates.
 
-Registration waits for one delivery attempt, so SMTP latency affects response time. A process shutdown after the database commit can interrupt delivery. There is no durable retry. Repeating registration with the same address returns a conflict and sends no email. The internal resend command provides a recovery path for unconfirmed accounts.
+Registration waits for one delivery attempt, so SMTP latency affects response time. A process shutdown after the database commit can interrupt delivery. There is no durable retry. Duplicate registration returns an internal conflict, produces HTTP 204 and sends no email. The internal resend command provides a recovery path for unconfirmed accounts.
 
-**Account enumeration and abuse.** Local checks showed that requests for pending accounts took longer because they waited for SMTP. Requests for missing and confirmed accounts finished after the lookup. These timing differences can reveal account state even when responses are identical. Before public exposure, mitigate and measure timing differences under realistic load, use consistent public responses, and limit requests by source and normalized recipient regardless of account state. Resend cooldowns, delivery quotas and abuse monitoring without raw addresses are still pending.
+**Account enumeration and abuse.** New registrations wait for SMTP while duplicates skip delivery. Local resend checks also showed longer response times for pending accounts than for missing or confirmed accounts. These timing differences can reveal account state even when responses are identical. Before public exposure, measure and mitigate timing differences under realistic load and limit requests by source and normalized recipient regardless of account state. Resend cooldowns, delivery quotas and abuse monitoring without raw addresses are still pending.
 
 The frontend must handle the confirmation fragment over HTTPS and keep it out of analytics and logs. Delivery failure flags require an active trace. Verify telemetry redaction and monitoring in the deployed environment. Local checks did not include an external OTLP collector.
 
