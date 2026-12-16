@@ -58,17 +58,19 @@ try
     builder.Services.AddSwaggerGen(options =>
     {
         // Describe input constraints without adding MVC validators ahead of the command.
+        static OpenApiSchema EmailSchema() => new()
+        {
+            Type = JsonSchemaType.String, Format = "email", WriteOnly = true,
+            Description = "Up to 256 UTF-16 code units after trimming."
+        };
+
         options.MapType<RegisterUserRequest>(() => new OpenApiSchema
         {
             Type = JsonSchemaType.Object,
             Required = new HashSet<string> { "email", "password" },
             Properties = new Dictionary<string, IOpenApiSchema>
             {
-                ["email"] = new OpenApiSchema
-                {
-                    Type = JsonSchemaType.String, Format = "email", WriteOnly = true,
-                    Description = "Up to 256 UTF-16 code units after trimming."
-                },
+                ["email"] = EmailSchema(),
                 ["password"] = new OpenApiSchema
                 {
                     Type = JsonSchemaType.String, Format = "password", WriteOnly = true,
@@ -93,6 +95,12 @@ try
                     Description = "Unpadded Base64Url code from the confirmation link fragment. Send it only in the JSON body."
                 }
             }
+        });
+        options.MapType<ResendEmailConfirmationRequest>(() => new OpenApiSchema
+        {
+            Type = JsonSchemaType.Object,
+            Required = new HashSet<string> { "email" },
+            Properties = new Dictionary<string, IOpenApiSchema> { ["email"] = EmailSchema() }
         });
     });
 

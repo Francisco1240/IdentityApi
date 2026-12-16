@@ -1,5 +1,6 @@
 using Application.Users.ConfirmEmail;
 using Application.Users.RegisterUser;
+using Application.Users.ResendEmailConfirmation;
 using Mediator;
 using Microsoft.AspNetCore.Mvc;
 using WebApi.Abstractions;
@@ -39,6 +40,19 @@ public sealed class UsersController(ISender sender) : ApiController(sender)
     public async Task<IActionResult> ConfirmEmail([FromBody] ConfirmEmailRequest request, CancellationToken cancellationToken)
     {
         var command = new ConfirmEmailCommand(request.UserId, request.Code);
+        var result = await Sender.Send(command, cancellationToken);
+
+        return result.IsSuccess ? NoContent() : HandleFailure(result);
+    }
+
+    [HttpPost("resend-confirmation")]
+    [EndpointSummary("Request another confirmation email")]
+    [EndpointDescription("A valid email address returns 204 regardless of account status or delivery outcome.")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    public async Task<IActionResult> ResendConfirmation(
+        [FromBody] ResendEmailConfirmationRequest request, CancellationToken cancellationToken)
+    {
+        var command = new ResendEmailConfirmationCommand(request.Email);
         var result = await Sender.Send(command, cancellationToken);
 
         return result.IsSuccess ? NoContent() : HandleFailure(result);

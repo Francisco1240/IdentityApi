@@ -40,7 +40,7 @@ public sealed class ConfirmationEmailTests
             config[setting] = value;
         }
 
-        builder.Services.AddSerilog(logger => logger.WriteTo.Sink(_logs));
+        builder.Services.AddSerilog(logger => logger.WriteTo.Sink(_logs), preserveStaticLogger: true);
         builder.Services.AddConfirmationEmail(config, builder.Environment);
         return builder.Build();
     }
@@ -55,8 +55,14 @@ public sealed class ConfirmationEmailTests
     [InlineData(false, "Smtp:Host", "external.example.test")]
     public async Task UnsafeSettings_PreventStartup(bool production, string key, string value)
     {
-        using var host = CreateHost(1025, production, key, value);
-        await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync(TestContext.Current.CancellationToken));
+        var staticLogger = Log.Logger;
+        using (var host = CreateHost(1025, production, key, value))
+        {
+            Assert.Same(staticLogger, Log.Logger);
+            await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync(TestContext.Current.CancellationToken));
+        }
+
+        Assert.Same(staticLogger, Log.Logger);
     }
 
     [Fact]

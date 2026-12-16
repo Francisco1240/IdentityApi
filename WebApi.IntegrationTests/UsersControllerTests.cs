@@ -27,6 +27,7 @@ public sealed class UsersControllerTests
 {
     private const string Route = "/api/users/register";
     private const string ConfirmationRoute = "/api/users/confirm-email";
+    private const string ResendRoute = "/api/users/resend-confirmation";
     private const string Email = "private@example.test";
     private const string Password = "  synthetic password 🔒  ";
     private static CancellationToken Cancellation => TestContext.Current.CancellationToken;
@@ -211,6 +212,111 @@ public sealed class UsersControllerTests
         Assert.Equal(nameof(ConfirmEmailRequest), request.ToString());
     }
 
+    [Fact]
+    public async Task ResendConfirmation_DeliveryFailureAndSuccessReturnTheSameEmpty204()
+    {
+        var traces = new CaptureActivities();
+        var calls = new List<string>();
+        var delivery = new RegistrationStub
+        {
+            OnResend = (email, _) =>
+            {
+                calls.Add(email);
+                return Task.FromResult(calls.Count == 1
+                    ? Result.Success()
+                    : Result.Failure(ConfirmationEmailErrors.DeliveryFailed));
+            }
+        };
+        await using var factory = new ApiFactory();
+        await using var host = ResendHost(factory, delivery, traces);
+        using var client = host.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var payload = new { email = $" {Email} " };
+            using var response = await PostWithTrace(client, ResendRoute, payload, traces, delivery.Id,
+                ConfirmationEmailErrors.DeliveryFailed.Code);
+            Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+            Assert.Empty(await response.Content.ReadAsByteArrayAsync(Cancellation));
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            Assert.Null(response.Headers.Location);
+            Assert.Null(response.Content.Headers.ContentType);
+        }
+
+        Assert.Equal(new[] { Email, Email }, calls);
+        AssertSafe(FormatLogs(factory), delivery.Id);
+    }
+
+    [Fact]
+    public async Task ResendConfirmation_InvalidInputPreservesValidationErrorsWithoutEchoingValues()
+    {
+        await using var factory = new ApiFactory();
+        using var client = factory.CreateHttpsClient();
+        using var missing = await client.PostAsJsonAsync(ResendRoute, new { }, Cancellation);
+        await AssertErrors(missing, RegistrationErrors.EmailRequired);
+
+        var invalid = Email + "@invalid";
+        using var malformed = await client.PostAsJsonAsync(ResendRoute, new { email = invalid }, Cancellation);
+        await AssertErrors(malformed, RegistrationErrors.InvalidEmail);
+        Assert.DoesNotContain(invalid, await malformed.Content.ReadAsStringAsync(Cancellation));
+        Assert.DoesNotContain(Email, FormatLogs(factory));
+    }
+
+    [Fact]
+    public async Task ResendConfirmation_ClientCancellationReachesDelivery()
+    {
+        var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivery = new RegistrationStub
+        {
+            OnResend = async (_, token) =>
+            {
+                started.SetResult(token);
+                await Task.Delay(TimeSpan.FromSeconds(5), token);
+                return Result.Success();
+            }
+        };
+        await using var factory = new ApiFactory();
+        await using var host = ResendHost(factory, delivery);
+        using var client = host.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(Cancellation);
+
+        var pending = client.PostAsJsonAsync(ResendRoute, new { email = Email }, caller.Token);
+        var deliveryToken = await started.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancellation);
+        await caller.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        Assert.True(deliveryToken.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task ResendConfirmation_OpenApiDescribesOnlyWriteOnlyEmailAndEmptySuccess()
+    {
+        await using var factory = new ApiFactory();
+        var document = factory.Services.GetRequiredService<ISwaggerProvider>().GetSwagger("v1");
+        var operation = document.Paths[ResendRoute].Operations![HttpMethod.Post];
+        var schema = operation.RequestBody!.Content!["application/json"].Schema!;
+        Assert.Equal("email", Assert.Single(schema.Required!));
+        var email = Assert.Single(schema.Properties!);
+        Assert.Equal("email", email.Key);
+        Assert.True(email.Value.WriteOnly);
+        Assert.Equal("email", email.Value.Format);
+        Assert.Equal(new[] { "204", "400", "415", "500" }, operation.Responses!.Keys.Order());
+        Assert.True(operation.Responses["204"].Content is null or { Count: 0 });
+
+        var request = new ResendEmailConfirmationRequest { Email = Email };
+        Assert.Equal("{}", JsonSerializer.Serialize(request));
+        Assert.Equal(nameof(ResendEmailConfirmationRequest), request.ToString());
+    }
+
+    private static WebApplicationFactory<Program> ResendHost(
+        ApiFactory factory, IConfirmationEmailDelivery delivery, CaptureActivities? traces = null) =>
+        factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.AddSingleton(delivery);
+            if (traces is not null)
+                services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(traces));
+        }));
+
     private static async Task AssertErrors(HttpResponseMessage response, params Error[] expected)
     {
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
@@ -293,6 +399,9 @@ public sealed class UsersControllerTests
             return Task.FromResult(Result.Failure(ConfirmationEmailErrors.DeliveryFailed));
         }
 
-        public Task<Result> ResendAsync(string email, CancellationToken token) => throw new NotSupportedException();
+        public Func<string, CancellationToken, Task<Result>> OnResend { get; init; } =
+            (_, _) => throw new NotSupportedException();
+
+        public Task<Result> ResendAsync(string email, CancellationToken token) => OnResend(email, token);
     }
 }
