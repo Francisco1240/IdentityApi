@@ -51,7 +51,36 @@ Send `application/json` with required string fields `email` and `password` over 
 | 415 | Unsupported content type. |
 | 500 | Unexpected failure or `Registration.Failed`. The client receives generic ProblemDetails. |
 
-Responses use `Cache-Control: no-store`. The controller dispatches the command without checking account existence first. Password validation precedes duplicate detection. Only `Registration.AccountAlreadyExists` is mapped to the same 204 as a successful registration. Timing differences and the lack of abuse controls still require restricted access before public rollout.
+Responses use `Cache-Control: no-store`. The controller dispatches the command without checking account existence first. Password validation precedes duplicate detection. Only `Registration.AccountAlreadyExists` is mapped to the same 204 as a successful registration. Keep access restricted until activation and timing risks are addressed.
+
+## User request limits (Phase 4.5.1)
+
+ASP.NET Core applies two concurrency limits and a sliding window per endpoint and peer IP before MVC. Invalid requests also consume IP permits. There is no waiting queue. The three POST routes share 32 simultaneous requests, of which at most 4 may be registrations. Both health checks bypass these limits.
+
+| POST route | RateLimiting section | PermitLimit | WindowMinutes |
+| --- | --- | ---: | ---: |
+| `/api/users/register` | Register | 5 | 15 |
+| `/api/users/resend-confirmation` | ResendConfirmation | 10 | 15 |
+| `/api/users/confirm-email` | ConfirmEmail | 30 | 5 |
+
+Set positive integer limits under `RateLimiting` in appsettings.json or override individual settings with environment variables such as `RateLimiting__Register__PermitLimit`. Windows use one segment per minute and accept 1–1440 minutes. `MaxConcurrentRegistrations` must not exceed `MaxConcurrentRequests`. Invalid limits prevent startup. Restart to apply changes.
+
+All three routes can return sanitized `application/problem+json` with `Cache-Control: no-store` before their normal responses.
+
+- **413** (`Request.BodyTooLarge`) for bodies over 16 KiB (16,384 bytes), including streamed bodies.
+- **429** (`Request.RateLimitExceeded`) when admission fails. IP rejections include `Retry-After` in whole seconds, using the full window if no estimate is available. Concurrency rejections omit the header.
+
+Limits are local to each process and reset on restart. IPv4-mapped IPv6 peers share the IPv4 quota. Missing peer addresses share one partition per route. The application uses `RemoteIpAddress` and does not parse client-supplied forwarding headers. Configure trusted proxies before deploying behind a load balancer or clients may share its quota. Monitor the ASP.NET Core rate limiting meter and tune limits under representative load.
+
+### Phase 4.5 roadmap
+
+1. **4.5.1 — HTTP protection** (implemented). Bound public requests independently of account state.
+2. **4.5.2 — Secure activation.** Verify mailbox ownership before establishing the effective password. Prevent credential replacement through link reuse and define pending-account expiry before enabling sign-in.
+3. **4.5.3 — Transactional email scheduling.** Persist the finalized registration flow and its confirmation job atomically in PostgreSQL using a specialized outbox.
+4. **4.5.4 — Background delivery.** Process jobs through a scoped consumer hosted by a BackgroundService, with recoverable reservations.
+5. **4.5.5 — Delivery safeguards.** Add recipient cooldowns, quotas, bounded retries and cleanup.
+6. **4.5.6 — Deployment checks.** Verify trusted proxies, telemetry, load and residual timing differences.
+7. **4.5.7 — Recovery and release verification.** Exercise restarts and concurrency and document delivery guarantees.
 
 ## Email confirmation
 
@@ -223,11 +252,12 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 123 cases:
+The Docker-free suite has 134 cases:
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
 | Domain.UnitTests | 3 | Result contracts, defensive validation copies, Error equality |
+| User request limits | 11 | IP and endpoint isolation, concurrency, health independence, body limits, startup validation and rejection privacy |
 | Application.UnitTests | 9 | Scoped ISender dispatch, input validation, delivery only after success, result preservation despite cancellation or delivery failure, and safe command formatting/serialization |
 | ResendEmailConfirmation handler | 7 | Validation before lookup, trimmed Unicode email, uniform results, failure tracing, caller cancellation and command privacy |
 | HTTP logging | 12 | Safe route templates, sanitized binding errors, payload/query exclusion, generic errors and fallback, correlation, host isolation, levels, properties and scopes |
@@ -247,7 +277,7 @@ The Docker-free suite has 123 cases:
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
-**All 152 tests passed in one Release run**, including 123 Docker-free cases and 29 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
+**Historical baseline before Phase 4.5.1.** All 152 tests passed in one Release run, including 123 Docker-free cases and 29 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
 
 After correcting Serilog isolation in the SMTP test host, all 123 Docker-free cases passed again. The 13 SMTP tests and the concurrent host isolation test also passed five consecutive rounds. The local sinks received events and the hosts preserved the process-wide logger throughout creation and disposal.
 
@@ -319,7 +349,7 @@ Incoming HTTP error spans omit `url.path` and `url.query` while retaining the ma
 
 Registration waits for one delivery attempt, so SMTP latency affects response time. A process shutdown after the database commit can interrupt delivery. There is no durable retry. Duplicate registration returns an internal conflict, produces HTTP 204 and sends no email. Unconfirmed users can request another message through `POST /api/users/resend-confirmation`.
 
-**Account enumeration and abuse.** New registrations wait for SMTP while duplicates skip delivery. Resend requests for pending accounts can wait up to the 30-second delivery budget. Missing and confirmed accounts skip SMTP. These timing differences can reveal account state even when responses are identical. Before public exposure, measure and mitigate timing differences under realistic load and limit requests by source and normalized recipient regardless of account state. Apply resend cooldowns and delivery quotas, monitor abuse without logging raw addresses and keep throttling responses independent of account state. These controls are still pending.
+**Account enumeration and abuse.** IP and concurrency limits reduce request volume. New registrations still wait for SMTP while duplicates skip delivery. Resend requests for pending accounts can wait up to the 30-second delivery budget. Missing and confirmed accounts skip SMTP. Before public exposure, mitigate and measure timing differences, protect normalized recipients regardless of account state and enforce cooldowns and delivery quotas without logging addresses.
 
 **Confirmation links.** The frontend is still pending. Serve it over HTTPS and remove the fragment from browser history after reading it. Keep the link and request body out of analytics, proxy logs and traces. A valid link remains reusable until expiration or invalidation. Before public exposure, limit confirmation attempts and measure timing differences between invalid links and missing accounts.
 

@@ -43,7 +43,7 @@ public static class TelemetryConfiguration
             .WithMetrics(metrics =>
             {
                 metrics.AddMeter("Microsoft.AspNetCore.Hosting", "Microsoft.AspNetCore.Server.Kestrel",
-                    "System.Runtime");
+                    "Microsoft.AspNetCore.RateLimiting", "System.Runtime");
                 if (exportEnabled)
                     metrics.AddOtlpExporter();
             });

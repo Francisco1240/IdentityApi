@@ -12,6 +12,7 @@ using WebApi.Contracts.Users;
 using WebApi.Email;
 using WebApi.ExceptionHandling;
 using WebApi.Observability;
+using WebApi.RateLimiting;
 
 // A local bootstrap logger captures failures before DI is available without sharing static state.
 using var bootstrap = LoggingConfiguration.CreateBootstrapLogger();
@@ -23,6 +24,7 @@ try
     builder.Services.AddApplication();
     builder.Services.AddPersistence(builder.Configuration);
     builder.Services.AddConfirmationEmail(builder.Configuration, builder.Environment);
+    builder.Services.AddUserRateLimiting();
 
     var protection = builder.Services.AddDataProtection().SetApplicationName("IdentityApi");
     var keysPath = builder.Configuration["DataProtection:KeysPath"];
@@ -130,6 +132,8 @@ try
         app.UseHttpsRedirection();
     }
 
+    app.UseRouting();
+    app.UseUserRequestLimits();
     app.UseAuthorization();
     app.MapControllers();
     app.MapHealthChecks("/health/live", new HealthCheckOptions

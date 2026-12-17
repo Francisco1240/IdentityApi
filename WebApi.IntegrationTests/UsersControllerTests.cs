@@ -120,7 +120,7 @@ public sealed class UsersControllerTests
         Assert.Equal("password", password.Format);
         Assert.Equal(15, password.MinLength);
         Assert.Equal(128, password.MaxLength);
-        Assert.Equal(new[] { "204", "400", "415", "500" }, operation.Responses!.Keys.Order());
+        Assert.Equal(new[] { "204", "400", "413", "415", "429", "500" }, operation.Responses!.Keys.Order());
         Assert.True(operation.Responses["204"].Content is null or { Count: 0 });
 
         var request = new RegisterUserRequest { Email = Email, Password = Password };
@@ -204,7 +204,7 @@ public sealed class UsersControllerTests
         Assert.Equal("uuid", schema.Properties["userId"].Format);
         Assert.True(schema.Properties["code"].WriteOnly);
         Assert.Equal(4096, schema.Properties["code"].MaxLength);
-        Assert.Equal(new[] { "204", "400", "415", "500" }, operation.Responses!.Keys.Order());
+        Assert.Equal(new[] { "204", "400", "413", "415", "429", "500" }, operation.Responses!.Keys.Order());
         Assert.True(operation.Responses["204"].Content is null or { Count: 0 });
 
         var request = new ConfirmEmailRequest { UserId = Guid.NewGuid(), Code = "private-code" };
@@ -300,7 +300,7 @@ public sealed class UsersControllerTests
         Assert.Equal("email", email.Key);
         Assert.True(email.Value.WriteOnly);
         Assert.Equal("email", email.Value.Format);
-        Assert.Equal(new[] { "204", "400", "415", "500" }, operation.Responses!.Keys.Order());
+        Assert.Equal(new[] { "204", "400", "413", "415", "429", "500" }, operation.Responses!.Keys.Order());
         Assert.True(operation.Responses["204"].Content is null or { Count: 0 });
 
         var request = new ResendEmailConfirmationRequest { Email = Email };
@@ -356,6 +356,37 @@ public sealed class UsersControllerTests
         var body = await response.Content.ReadAsStringAsync(Cancellation);
         AssertSafe(body + response.Headers + response.Content.Headers + telemetry, id, sensitiveValues);
         return response;
+    }
+
+    [Fact]
+    public async Task RateLimitedRegistration_SkipsHandlerAndPreservesPrivacy()
+    {
+        var registration = new RegistrationStub { Outcome = RegistrationErrors.AccountAlreadyExists };
+        var traces = new CaptureActivities();
+        await using var factory = new ApiFactory();
+        await using var host = factory.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("RateLimiting:Register:PermitLimit", "1");
+            builder.ConfigureTestServices(services =>
+            {
+                services.AddSingleton<IUserRegistrationService>(registration);
+                services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(traces));
+            });
+        });
+        using var client = host.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
+        var payload = new { email = Email, password = Password };
+        using var first = await client.PostAsJsonAsync(Route, payload, Cancellation);
+        Assert.Equal(HttpStatusCode.NoContent, first.StatusCode);
+        using var rejected = await PostWithTrace(client, Route, payload, traces, registration.Id);
+        Assert.Equal(1, registration.Calls);
+        Assert.Equal(HttpStatusCode.TooManyRequests, rejected.StatusCode);
+        Assert.True(rejected.Headers.CacheControl?.NoStore);
+        Assert.True(rejected.Headers.RetryAfter?.Delta > TimeSpan.Zero);
+        Assert.Equal("application/problem+json", rejected.Content.Headers.ContentType?.MediaType);
+        using var problem = JsonDocument.Parse(await rejected.Content.ReadAsStringAsync(Cancellation));
+        Assert.Equal(429, problem.RootElement.GetProperty("status").GetInt32());
+        Assert.Equal("Request.RateLimitExceeded", problem.RootElement.GetProperty("type").GetString());
+        AssertSafe(FormatLogs(factory), registration.Id);
     }
 
     private static string FormatLogs(ApiFactory factory)
