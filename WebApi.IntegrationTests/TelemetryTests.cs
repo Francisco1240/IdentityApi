@@ -13,6 +13,31 @@ namespace WebApi.IntegrationTests;
 public sealed class TelemetryTests
 {
     [Fact]
+    public async Task NpgsqlFailure_RedactsExceptionEventsAndNonServerStatusBeforeExport()
+    {
+        var capture = new CaptureActivities();
+        await using var original = new ApiFactory();
+        await using var host = original.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+            services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(capture))));
+        _ = host.Services.GetRequiredService<TracerProvider>();
+        using var source = new ActivitySource("Npgsql");
+        using var span = source.StartActivity("query", ActivityKind.Client);
+        Assert.NotNull(span);
+        span.SetTag("db.query.text", "SELECT 'private-marker'");
+        span.AddException(new IOException("private-marker"));
+        span.SetStatus(ActivityStatusCode.Error, "private-marker");
+        span.Stop();
+
+        var captured = Assert.Single(capture.Activities, a => a == span);
+        Assert.Equal(ActivityStatusCode.Error, captured.Status);
+        Assert.DoesNotContain("private-marker", captured.StatusDescription);
+        Assert.Null(captured.GetTagItem("db.query.text"));
+        var tags = Assert.Single(captured.Events).Tags.ToDictionary();
+        Assert.Equal(typeof(IOException).FullName, tags["exception.type"]);
+        Assert.DoesNotContain("private-marker", string.Join(" ", tags));
+    }
+
+    [Fact]
     public async Task HttpTrace_PreservesIncomingContextAndCorrelatesWithSerilog()
     {
         var capture = new CaptureActivities();

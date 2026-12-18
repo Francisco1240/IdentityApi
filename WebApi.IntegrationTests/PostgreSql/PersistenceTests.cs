@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Persistence;
+using Persistence.Identity;
 
 namespace WebApi.IntegrationTests.PostgreSql;
 
@@ -19,6 +20,7 @@ public sealed class PersistenceTests(PostgreSqlFixture fixture)
         Assert.Contains(applied, name => name.EndsWith("_RemoveSampleDomain"));
         Assert.Contains(applied, name => name.EndsWith("_AddAspNetCoreIdentity"));
         Assert.Contains(applied, name => name.EndsWith("_RequireUniqueEmail"));
+        Assert.Contains(applied, name => name.EndsWith("_PendingRegistrationExpiry"));
         Assert.Empty(await db.Database.GetPendingMigrationsAsync(TestContext.Current.CancellationToken));
         var count = await db.Database.SqlQueryRaw<int>(
             "SELECT count(*)::int AS \"Value\" FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('Country', 'Person')")
@@ -26,6 +28,29 @@ public sealed class PersistenceTests(PostgreSqlFixture fixture)
         Assert.Equal(0, count);
         Assert.False(await db.Users.AnyAsync(TestContext.Current.CancellationToken));
         Assert.False(await db.Roles.AnyAsync(TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task Cleanup_DeletesOnlyExpiredUnassociatedPreregistrations()
+    {
+        using var scope = fixture.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var cancellation = TestContext.Current.CancellationToken;
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellation);
+        var past = DateTimeOffset.UtcNow.AddDays(-1);
+        var expired = new ApplicationUser { RegistrationExpiresAtUtc = past };
+        var protectedUser = new ApplicationUser { RegistrationExpiresAtUtc = past };
+        db.Users.AddRange(expired, protectedUser, new ApplicationUser(),
+            new ApplicationUser { RegistrationExpiresAtUtc = DateTimeOffset.UtcNow.AddDays(1) },
+            new ApplicationUser { RegistrationExpiresAtUtc = past, EmailConfirmed = true },
+            new ApplicationUser { RegistrationExpiresAtUtc = past, PasswordHash = "legacy" });
+        db.UserClaims.Add(new() { UserId = protectedUser.Id, ClaimType = "test", ClaimValue = "value" });
+        await db.SaveChangesAsync(cancellation);
+        var cleanup = scope.ServiceProvider.GetRequiredService<PendingRegistrationCleanup>();
+        Assert.Equal(1, await cleanup.DeleteBatchAsync(cancellation));
+        Assert.False(await db.Users.AnyAsync(u => u.Id == expired.Id, cancellation));
+        Assert.True(await db.UserClaims.AnyAsync(c => c.UserId == protectedUser.Id, cancellation));
+        Assert.Equal(0, await cleanup.DeleteBatchAsync(cancellation));
     }
 
     [Fact]

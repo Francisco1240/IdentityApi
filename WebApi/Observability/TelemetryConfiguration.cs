@@ -36,7 +36,8 @@ public static class TelemetryConfiguration
                     })
                     .AddHttpClientInstrumentation()
                     // Npgsql already emits activities; no additional instrumentation package is needed.
-                    .AddSource("Npgsql");
+                    .AddSource("Npgsql")
+                    .AddProcessor(_ => new NpgsqlTraceSanitizer());
                 if (exportEnabled)
                     tracing.AddOtlpExporter();
             })

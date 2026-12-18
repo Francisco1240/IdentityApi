@@ -1,7 +1,7 @@
+using Application.Abstractions.Identity;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
-using Application.Abstractions.Identity;
 using Application.Users.RegisterUser;
 using Domain.Shared;
 using Microsoft.AspNetCore.TestHost;
@@ -16,7 +16,7 @@ namespace WebApi.IntegrationTests;
 public sealed class RateLimitingTests
 {
     private const string Register = "/api/users/register";
-    private const string Confirm = "/api/users/confirm-email";
+    private const string Confirm = "/api/users/activate";
     private const string Resend = "/api/users/resend-confirmation";
     private static CancellationToken Cancellation => TestContext.Current.CancellationToken;
 
@@ -87,11 +87,12 @@ public sealed class RateLimitingTests
         {
             builder.UseSetting("RateLimiting:MaxConcurrentRequests", total.ToString());
             builder.UseSetting("RateLimiting:MaxConcurrentRegistrations", "1");
+            builder.UseSetting("RateLimiting:MaxConcurrentActivations", "1");
             builder.ConfigureTestServices(services => services.AddSingleton<IUserRegistrationService>(registration));
         });
         using var client = host.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
         var pending = client.PostAsJsonAsync(Register,
-            new { email = "user@example.test", password = "synthetic password" }, Cancellation);
+            new { email = "user@example.test" }, Cancellation);
         try
         {
             await registration.Started.Task.WaitAsync(TimeSpan.FromSeconds(10), Cancellation);
@@ -116,9 +117,51 @@ public sealed class RateLimitingTests
         Assert.Equal(HttpStatusCode.BadRequest, next.StatusCode);
     }
 
+    [Fact]
+    public async Task HeldActivation_OnlyBlocksOtherActivations()
+    {
+        var service = new HeldActivation();
+        await using var factory = new ApiFactory();
+        await using var host = factory.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("RateLimiting:MaxConcurrentActivations", "1");
+            builder.ConfigureTestServices(services => services.AddSingleton<IAccountActivationService>(service));
+        });
+        using var client = host.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
+        var pending = client.PostAsJsonAsync(Confirm, new { userId = Guid.NewGuid(), code = "code", password = "value" }, Cancellation);
+        try
+        {
+            await service.Started.Task.WaitAsync(TimeSpan.FromSeconds(10), Cancellation);
+            using var blocked = await client.PostAsJsonAsync(Confirm, new { }, Cancellation);
+            Assert.Equal(HttpStatusCode.TooManyRequests, blocked.StatusCode);
+            using var other = await client.PostAsJsonAsync(Register, new { }, Cancellation);
+            Assert.Equal(HttpStatusCode.BadRequest, other.StatusCode);
+        }
+        finally
+        {
+            service.Release.TrySetResult();
+        }
+        using var completed = await pending;
+        Assert.Equal(HttpStatusCode.NoContent, completed.StatusCode);
+    }
+
+    private sealed class HeldActivation : IAccountActivationService
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<Result> ActivateAsync(Guid userId, string code, string? password, CancellationToken token)
+        {
+            Started.SetResult();
+            await Release.Task.WaitAsync(token);
+            return Result.Success();
+        }
+    }
+
     [Theory]
+    [InlineData("MaxConcurrentActivations", "0")]
     [InlineData("Register:PermitLimit", "0")]
-    [InlineData("ConfirmEmail:WindowMinutes", "-1")]
+    [InlineData("ActivateAccount:WindowMinutes", "-1")]
     [InlineData("MaxConcurrentRegistrations", "33")]
     public async Task InvalidLimitsPreventStartup(string option, string value)
     {
@@ -135,7 +178,7 @@ public sealed class RateLimitingTests
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public async Task<Result<RegisterUserResponse>> RegisterAsync(string email, string password, CancellationToken token)
+        public async Task<Result<RegisterUserResponse>> RegisterAsync(string email, CancellationToken token)
         {
             Started.SetResult();
             await Release.Task.WaitAsync(token);

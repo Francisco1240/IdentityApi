@@ -1,4 +1,4 @@
-using Application.Users.ConfirmEmail;
+using Application.Users.ActivateAccount;
 using Application.Users.RegisterUser;
 using Application.Users.ResendEmailConfirmation;
 using Mediator;
@@ -29,7 +29,7 @@ public sealed class UsersController(ISender sender) : ApiController(sender)
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     public async Task<IActionResult> Register([FromBody] RegisterUserRequest request, CancellationToken cancellationToken)
     {
-        var command = new RegisterUserCommand(request.Email, request.Password);
+        var command = new RegisterUserCommand(request.Email);
         var result = await Sender.Send(command, cancellationToken);
 
         if (result.IsSuccess || result.Error == RegistrationErrors.AccountAlreadyExists)
@@ -40,14 +40,14 @@ public sealed class UsersController(ISender sender) : ApiController(sender)
         return HandleFailure(result);
     }
 
-    [HttpPost("confirm-email")]
-    [EnableRateLimiting(nameof(UserRequestLimits.ConfirmEmail))]
-    [EndpointSummary("Confirm an email address")]
-    [EndpointDescription("A valid link returns 204, including on repeat requests. Invalid or expired links return 400.")]
+    [HttpPost("activate")]
+    [EnableRateLimiting(nameof(UserRequestLimits.ActivateAccount))]
+    [EndpointSummary("Activate an account and set its password")]
+    [EndpointDescription("Activation returns 204 once. Invalid, expired or consumed links return 400.")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
-    public async Task<IActionResult> ConfirmEmail([FromBody] ConfirmEmailRequest request, CancellationToken cancellationToken)
+    public async Task<IActionResult> ActivateAccount([FromBody] ActivateAccountRequest request, CancellationToken cancellationToken)
     {
-        var command = new ConfirmEmailCommand(request.UserId, request.Code);
+        var command = new ActivateAccountCommand(request.UserId, request.Code, request.Password);
         var result = await Sender.Send(command, cancellationToken);
 
         return result.IsSuccess ? NoContent() : HandleFailure(result);
@@ -55,7 +55,7 @@ public sealed class UsersController(ISender sender) : ApiController(sender)
 
     [HttpPost("resend-confirmation")]
     [EnableRateLimiting(nameof(UserRequestLimits.ResendConfirmation))]
-    [EndpointSummary("Request another confirmation email")]
+    [EndpointSummary("Request another activation email")]
     [EndpointDescription("A valid email address returns 204 regardless of account status or delivery outcome.")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     public async Task<IActionResult> ResendConfirmation(

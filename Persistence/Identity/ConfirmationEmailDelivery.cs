@@ -9,7 +9,7 @@ namespace Persistence.Identity;
 
 internal sealed class ConfirmationEmailDelivery(
     UserManager<ApplicationUser> users,
-    IConfirmationEmailSender sender) : IConfirmationEmailDelivery
+    IConfirmationEmailSender sender, TimeProvider clock) : IConfirmationEmailDelivery
 {
     private static readonly TimeSpan DeliveryTimeout = TimeSpan.FromSeconds(30);
 
@@ -35,7 +35,7 @@ internal sealed class ConfirmationEmailDelivery(
                 return Result.Success();
             }
 
-            var token = await users.GenerateEmailConfirmationTokenAsync(user);
+            var token = await users.GenerateUserTokenAsync(user, TokenOptions.DefaultProvider, AccountActivationService.Purpose);
             budget.Token.ThrowIfCancellationRequested();
             var code = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(token));
 
@@ -60,7 +60,9 @@ internal sealed class ConfirmationEmailDelivery(
         Guid? userId, string? email, CancellationToken cancellationToken)
     {
         // Read persisted values even if this scope tracks an edited or stale account.
-        var pending = users.Users.AsNoTracking().Where(user => !user.EmailConfirmed);
+        var now = clock.GetUtcNow();
+        var pending = users.Users.AsNoTracking().Where(user => !user.EmailConfirmed &&
+            user.PasswordHash == null && user.RegistrationExpiresAtUtc > now);
         if (userId is Guid id)
         {
             if (id == Guid.Empty)

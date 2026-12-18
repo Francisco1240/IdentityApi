@@ -1,3 +1,4 @@
+using WebApi.BackgroundServices;
 using Application;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
@@ -25,6 +26,7 @@ try
     builder.Services.AddPersistence(builder.Configuration);
     builder.Services.AddConfirmationEmail(builder.Configuration, builder.Environment);
     builder.Services.AddUserRateLimiting();
+    builder.Services.AddHostedService<PendingRegistrationCleanupWorker>();
 
     var protection = builder.Services.AddDataProtection().SetApplicationName("IdentityApi");
     var keysPath = builder.Configuration["DataProtection:KeysPath"];
@@ -69,32 +71,33 @@ try
         options.MapType<RegisterUserRequest>(() => new OpenApiSchema
         {
             Type = JsonSchemaType.Object,
-            Required = new HashSet<string> { "email", "password" },
+            AdditionalPropertiesAllowed = false,
+            Required = new HashSet<string> { "email" },
             Properties = new Dictionary<string, IOpenApiSchema>
             {
-                ["email"] = EmailSchema(),
-                ["password"] = new OpenApiSchema
-                {
-                    Type = JsonSchemaType.String, Format = "password", WriteOnly = true,
-                    MinLength = 15, MaxLength = 128,
-                    Description = "Unicode characters, including spaces. Whitespace is preserved."
-                }
+                ["email"] = EmailSchema()
             }
         });
-        options.MapType<ConfirmEmailRequest>(() => new OpenApiSchema
+        options.MapType<ActivateAccountRequest>(() => new OpenApiSchema
         {
             Type = JsonSchemaType.Object,
-            Required = new HashSet<string> { "userId", "code" },
+            Required = new HashSet<string> { "userId", "code", "password" },
             Properties = new Dictionary<string, IOpenApiSchema>
             {
                 ["userId"] = new OpenApiSchema
                 {
                     Type = JsonSchemaType.String, Format = "uuid", WriteOnly = true
                 },
+                ["password"] = new OpenApiSchema
+                {
+                    Type = JsonSchemaType.String, Format = "password", WriteOnly = true,
+                    MinLength = 15, MaxLength = 128,
+                    Description = "Unicode characters, including spaces. Whitespace is preserved."
+                },
                 ["code"] = new OpenApiSchema
                 {
                     Type = JsonSchemaType.String, WriteOnly = true, MaxLength = 4096,
-                    Description = "Unpadded Base64Url code from the confirmation link fragment. Send it only in the JSON body."
+                    Description = "Unpadded Base64Url code from the activation link fragment. Send it only in the JSON body."
                 }
             }
         });

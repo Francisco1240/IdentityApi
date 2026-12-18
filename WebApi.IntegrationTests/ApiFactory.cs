@@ -26,7 +26,7 @@ public sealed class ApiFactory(string minimumLevel = "Information",
             {
                 ["Email:FromName"] = "IdentityApi",
                 ["Email:FromAddress"] = "no-reply@example.test",
-                ["Email:ConfirmationUrl"] = "https://example.test/confirm-email",
+                ["Email:ConfirmationUrl"] = "https://example.test/activate",
                 ["Smtp:Host"] = "127.0.0.1",
                 ["Smtp:Port"] = "1",
                 ["Smtp:Security"] = "StartTls",

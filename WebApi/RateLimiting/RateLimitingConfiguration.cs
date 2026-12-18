@@ -25,13 +25,16 @@ public static class RateLimitingConfiguration
                 PartitionedRateLimiter.Create<HttpContext, string>(_ =>
                     Concurrent("users", limits.MaxConcurrentRequests)),
                 PartitionedRateLimiter.Create<HttpContext, string>(http =>
-                    Policy(http) == nameof(limits.Register)
-                        ? Concurrent("register", limits.MaxConcurrentRegistrations)
-                        : RateLimitPartition.GetNoLimiter("other")));
+                    Policy(http) switch
+                    {
+                        nameof(limits.Register) => Concurrent("register", limits.MaxConcurrentRegistrations),
+                        nameof(limits.ActivateAccount) => Concurrent("activate", limits.MaxConcurrentActivations),
+                        _ => RateLimitPartition.GetNoLimiter("other")
+                    }));
 
             options.AddPolicy(nameof(limits.Register), new IpPolicy(limits.Register));
             options.AddPolicy(nameof(limits.ResendConfirmation), new IpPolicy(limits.ResendConfirmation));
-            options.AddPolicy(nameof(limits.ConfirmEmail), new IpPolicy(limits.ConfirmEmail));
+            options.AddPolicy(nameof(limits.ActivateAccount), new IpPolicy(limits.ActivateAccount));
         });
     }
 
@@ -47,7 +50,7 @@ public static class RateLimitingConfiguration
 
     public static void UseUserRequestLimits(this WebApplication app) =>
         app.UseWhen(http => Policy(http) is nameof(UserRequestLimits.Register)
-            or nameof(UserRequestLimits.ConfirmEmail) or nameof(UserRequestLimits.ResendConfirmation), branch =>
+            or nameof(UserRequestLimits.ActivateAccount) or nameof(UserRequestLimits.ResendConfirmation), branch =>
         {
             branch.UseRateLimiter();
             branch.Use(LimitBodyAsync);

@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Persistence;
 using Testcontainers.PostgreSql;
@@ -64,7 +65,7 @@ public sealed class PostgreSqlFixture : IAsyncLifetime
         if (_container is null || _connectionString is null)
             throw new InvalidOperationException("The owned test container has not been initialized.");
         return new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseNpgsql(_connectionString).Options);
+            .UseNpgsql(_connectionString).Options, NullLogger<ApplicationDbContext>.Instance);
     }
 
     public Task PauseDatabaseAsync(CancellationToken token) => _container!.PauseAsync(token);

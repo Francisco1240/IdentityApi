@@ -18,29 +18,12 @@ public sealed class RegisterUserCommandHandler(
         cancellationToken.ThrowIfCancellationRequested();
 
         var email = command.Email?.Trim();
-        var errors = new List<Error>();
-
         if (string.IsNullOrEmpty(email))
-        {
-            errors.Add(RegistrationErrors.EmailRequired);
-        }
-        else if (email.Length > 256)
-        {
-            errors.Add(RegistrationErrors.EmailTooLong);
-        }
+            return ValidationResult<RegisterUserResponse>.WithErrors([RegistrationErrors.EmailRequired]);
+        if (email.Length > 256)
+            return ValidationResult<RegisterUserResponse>.WithErrors([RegistrationErrors.EmailTooLong]);
 
-        if (string.IsNullOrEmpty(command.Password))
-        {
-            errors.Add(RegistrationErrors.PasswordRequired);
-        }
-
-        if (errors.Count > 0)
-        {
-            return ValidationResult<RegisterUserResponse>.WithErrors(errors.ToArray());
-        }
-
-        // Password policy and email validity are evaluated by Identity, not duplicated here.
-        var result = await registration.RegisterAsync(email!, command.Password!, cancellationToken);
+        var result = await registration.RegisterAsync(email, cancellationToken);
         if (result.IsFailure)
         {
             return result;

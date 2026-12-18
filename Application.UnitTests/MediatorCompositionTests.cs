@@ -15,7 +15,7 @@ public sealed class MediatorCompositionTests
         services.AddApplication();
         services.AddScoped<IUserRegistrationService, RegistrationStub>();
         services.AddScoped<IConfirmationEmailDelivery, DeliveryStub>();
-        services.AddScoped<IEmailConfirmationService, ConfirmationStub>();
+        services.AddScoped<IAccountActivationService, ConfirmationStub>();
         using var provider = services.BuildServiceProvider(new ServiceProviderOptions
         {
             ValidateScopes = true,
@@ -26,7 +26,7 @@ public sealed class MediatorCompositionTests
         var sender = first.ServiceProvider.GetRequiredService<ISender>();
         Assert.Same(sender, first.ServiceProvider.GetRequiredService<ISender>());
         Assert.NotSame(sender, second.ServiceProvider.GetRequiredService<ISender>());
-        var result = await sender.Send(new RegisterUserCommand("user@example.test", "synthetic pass phrase"), TestContext.Current.CancellationToken);
+        var result = await sender.Send(new RegisterUserCommand("user@example.test"), TestContext.Current.CancellationToken);
         var registration = (RegistrationStub)first.ServiceProvider.GetRequiredService<IUserRegistrationService>();
         Assert.Same(registration.Result, result);
         Assert.Equal(1, registration.Calls);

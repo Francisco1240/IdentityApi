@@ -1,6 +1,6 @@
 using System.Text;
 using Application.Abstractions.Identity;
-using Application.Users.ConfirmEmail;
+using Application.Users.ActivateAccount;
 using Domain.Shared;
 using Mediator;
 using Microsoft.AspNetCore.Identity;
@@ -16,14 +16,15 @@ using Serilog.Formatting.Compact;
 
 namespace WebApi.IntegrationTests;
 
-public sealed class EmailConfirmationServiceTests
+public sealed class AccountActivationServiceTests
 {
+    private const string Password = "  long private test phrase  ";
     private static string Encode(string token) => WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(token));
 
     private static void AssertInvalid(Result result)
     {
         var validation = Assert.IsType<ValidationResult>(result);
-        Assert.Equal(EmailConfirmationErrors.InvalidCode, Assert.Single(validation.Errors));
+        Assert.Equal(AccountActivationErrors.InvalidCode, Assert.Single(validation.Errors));
     }
 
     [Fact]
@@ -31,22 +32,22 @@ public sealed class EmailConfirmationServiceTests
     {
         await using var factory = new ApiFactory();
         using var scope = factory.Services.CreateScope();
-        var service = scope.ServiceProvider.GetRequiredService<IEmailConfirmationService>();
+        var service = scope.ServiceProvider.GetRequiredService<IAccountActivationService>();
         using var other = factory.Services.CreateScope();
-        Assert.Same(service, scope.ServiceProvider.GetRequiredService<IEmailConfirmationService>());
-        Assert.NotSame(service, other.ServiceProvider.GetRequiredService<IEmailConfirmationService>());
+        Assert.Same(service, scope.ServiceProvider.GetRequiredService<IAccountActivationService>());
+        Assert.NotSame(service, other.ServiceProvider.GetRequiredService<IAccountActivationService>());
 
         foreach (var code in new[] { "!", "A", "YQ==", "_w", Encode("invalid!"), Encode("YQ== "), new string('A', 4097) })
         {
-            AssertInvalid(await service.ConfirmAsync(Guid.NewGuid(), code, TestContext.Current.CancellationToken));
+            AssertInvalid(await service.ActivateAsync(Guid.NewGuid(), code, Password, TestContext.Current.CancellationToken));
         }
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            service.ConfirmAsync(Guid.NewGuid(), "!", new CancellationToken(true)));
+            service.ActivateAsync(Guid.NewGuid(), "!", Password, new CancellationToken(true)));
     }
 
     [Fact]
-    public async Task Mediator_ValidatesEvenAfterSuccessAndWritesOnlyOnce()
+    public async Task Mediator_RejectsReplayAndWritesOnlyOnce()
     {
         await using var factory = new ApiFactory();
         await using var host = factory.WithWebHostBuilder(builder =>
@@ -55,20 +56,25 @@ public sealed class EmailConfirmationServiceTests
         var sender = scope.ServiceProvider.GetRequiredService<ISender>();
         var manager = scope.ServiceProvider.GetRequiredService<ControlledManager>();
         var user = manager.Account;
-        var token = await manager.GenerateEmailConfirmationTokenAsync(user);
+        var token = await manager.GenerateUserTokenAsync(user, TokenOptions.DefaultProvider, "IdentityApi.AccountActivation.v1");
         var code = Encode(token);
-        var command = new ConfirmEmailCommand(user.Id, code);
+        var command = new ActivateAccountCommand(user.Id, code, Password);
         var cancellation = TestContext.Current.CancellationToken;
 
-        AssertInvalid(await sender.Send(new ConfirmEmailCommand(Guid.NewGuid(), code), cancellation));
+        AssertInvalid(await sender.Send(new ActivateAccountCommand(Guid.NewGuid(), code, Password), cancellation));
+        var legacy = await manager.GenerateEmailConfirmationTokenAsync(user);
+        AssertInvalid(await sender.Send(new ActivateAccountCommand(user.Id, Encode(legacy), Password), cancellation));
+        var second = await manager.GenerateUserTokenAsync(user, TokenOptions.DefaultProvider, "IdentityApi.AccountActivation.v1");
+        var stamp = user.SecurityStamp;
         Assert.True((await sender.Send(command, cancellation)).IsSuccess);
+        Assert.NotEqual(stamp, user.SecurityStamp);
+        Assert.False(await manager.VerifyUserTokenAsync(user, TokenOptions.DefaultProvider,
+            "IdentityApi.AccountActivation.v1", second));
         Assert.True(user.EmailConfirmed);
-        Assert.True((await sender.Send(command, cancellation)).IsSuccess);
-
-        var wrongPurpose = await manager.GeneratePasswordResetTokenAsync(user);
-        AssertInvalid(await sender.Send(new ConfirmEmailCommand(user.Id, Encode(wrongPurpose)), cancellation));
-        user.SecurityStamp = Guid.NewGuid().ToString();
+        Assert.Null(user.RegistrationExpiresAtUtc);
+        Assert.True(await manager.CheckPasswordAsync(user, Password));
         AssertInvalid(await sender.Send(command, cancellation));
+
         Assert.Equal(1, manager.Writes);
 
         var logs = factory.Sink.Events;
@@ -85,21 +91,69 @@ public sealed class EmailConfirmationServiceTests
     }
 
     [Fact]
-    public async Task ExpiredToken_IsRejectedEvenForConfirmedAccount()
+    public async Task InvalidPasswordsLeaveTheLinkUsableAndNoPendingWrite()
+    {
+        await using var factory = new ApiFactory();
+        await using var host = factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(UseControlledManager));
+        using var scope = host.Services.CreateScope();
+        var manager = scope.ServiceProvider.GetRequiredService<ControlledManager>();
+        var service = scope.ServiceProvider.GetRequiredService<IAccountActivationService>();
+        var user = manager.Account;
+        var code = Encode(await manager.GenerateUserTokenAsync(user, TokenOptions.DefaultProvider, "IdentityApi.AccountActivation.v1"));
+        var token = TestContext.Current.CancellationToken;
+        foreach (var (password, error) in new (string?, string)[]
+                 { (null, "PasswordRequired"), ("short", "PasswordTooShort"), (new string('a', 129), "PasswordTooLong") })
+        {
+            var result = await service.ActivateAsync(user.Id, code, password, token);
+            Assert.Equal("Registration." + error, Assert.Single(Assert.IsType<ValidationResult>(result).Errors).Code);
+            Assert.False(user.EmailConfirmed);
+            Assert.Null(user.PasswordHash);
+            Assert.NotNull(user.RegistrationExpiresAtUtc);
+            Assert.Equal(0, manager.Writes);
+        }
+        Assert.True((await service.ActivateAsync(user.Id, code, Password, token)).IsSuccess);
+    }
+
+    [Theory]
+    [InlineData("expired")]
+    [InlineData("unmanaged")]
+    [InlineData("legacy")]
+    [InlineData("rotated")]
+    public async Task IneligibleAccountsCannotActivate(string state)
+    {
+        await using var factory = new ApiFactory();
+        await using var host = factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(UseControlledManager));
+        using var scope = host.Services.CreateScope();
+        var manager = scope.ServiceProvider.GetRequiredService<ControlledManager>();
+        var service = scope.ServiceProvider.GetRequiredService<IAccountActivationService>();
+        var user = manager.Account;
+        var code = Encode(await manager.GenerateUserTokenAsync(user, TokenOptions.DefaultProvider, "IdentityApi.AccountActivation.v1"));
+        switch (state)
+        {
+            case "expired": user.RegistrationExpiresAtUtc = DateTimeOffset.UtcNow; break;
+            case "unmanaged": user.RegistrationExpiresAtUtc = null; break;
+            case "legacy": user.PasswordHash = "existing"; break;
+            case "rotated": user.SecurityStamp = Guid.NewGuid().ToString(); break;
+        }
+        AssertInvalid(await service.ActivateAsync(user.Id, code, "short", TestContext.Current.CancellationToken));
+        Assert.Equal(0, manager.Writes);
+    }
+
+    [Fact]
+    public async Task ExpiredToken_IsRejectedForPendingAccount()
     {
         await using var factory = new ApiFactory();
         await using var host = factory.WithWebHostBuilder(builder =>
             builder.ConfigureTestServices(UseControlledManager));
         using var scope = host.Services.CreateScope();
         var manager = scope.ServiceProvider.GetRequiredService<ControlledManager>();
-        var service = scope.ServiceProvider.GetRequiredService<IEmailConfirmationService>();
+        var service = scope.ServiceProvider.GetRequiredService<IAccountActivationService>();
         var user = manager.Account;
-        user.EmailConfirmed = true;
-        var code = Encode(await manager.GenerateEmailConfirmationTokenAsync(user));
+        var code = Encode(await manager.GenerateUserTokenAsync(user, TokenOptions.DefaultProvider, "IdentityApi.AccountActivation.v1"));
         scope.ServiceProvider.GetRequiredService<IOptions<DataProtectionTokenProviderOptions>>()
             .Value.TokenLifespan = TimeSpan.FromMinutes(-1);
 
-        AssertInvalid(await service.ConfirmAsync(user.Id, code, TestContext.Current.CancellationToken));
+        AssertInvalid(await service.ActivateAsync(user.Id, code, Password, TestContext.Current.CancellationToken));
         Assert.Equal(0, manager.Writes);
     }
 
@@ -111,12 +165,12 @@ public sealed class EmailConfirmationServiceTests
             builder.ConfigureTestServices(UseControlledManager));
         using var scope = host.Services.CreateScope();
         var manager = scope.ServiceProvider.GetRequiredService<ControlledManager>();
-        var service = scope.ServiceProvider.GetRequiredService<IEmailConfirmationService>();
-        var code = Encode(await manager.GenerateEmailConfirmationTokenAsync(manager.Account));
+        var service = scope.ServiceProvider.GetRequiredService<IAccountActivationService>();
+        var code = Encode(await manager.GenerateUserTokenAsync(manager.Account, TokenOptions.DefaultProvider, "IdentityApi.AccountActivation.v1"));
         manager.WriteException = new DbUpdateException("synthetic store failure");
 
         var error = await Assert.ThrowsAsync<DbUpdateException>(() =>
-            service.ConfirmAsync(manager.Account.Id, code, TestContext.Current.CancellationToken));
+            service.ActivateAsync(manager.Account.Id, code, Password, TestContext.Current.CancellationToken));
 
         Assert.Same(manager.WriteException, error);
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -131,7 +185,7 @@ public sealed class EmailConfirmationServiceTests
     [InlineData("emailChanged")]
     [InlineData("deleted")]
     [InlineData("unknownError")]
-    public async Task FailedWrite_OnlyAcceptsTheSameConfirmedAccountWithAValidToken(string scenario)
+    public async Task FailedWrite_DetachesChangesAndRejectsStaleActivation(string scenario)
     {
         await using var factory = new ApiFactory();
         await using var host = factory.WithWebHostBuilder(builder =>
@@ -139,10 +193,11 @@ public sealed class EmailConfirmationServiceTests
         using var scope = host.Services.CreateScope();
         var manager = scope.ServiceProvider.GetRequiredService<ControlledManager>();
         var user = manager.Account;
-        var code = Encode(await manager.GenerateEmailConfirmationTokenAsync(user));
+        var code = Encode(await manager.GenerateUserTokenAsync(user, TokenOptions.DefaultProvider, "IdentityApi.AccountActivation.v1"));
         manager.WriteError = scenario == "unknownError" ? "InternalError" : "ConcurrencyFailure";
         manager.AfterConflict = scenario == "deleted" ? null : new ApplicationUser
         {
+            RegistrationExpiresAtUtc = DateTimeOffset.UtcNow.AddDays(1),
             Id = user.Id,
             Email = scenario == "emailChanged" ? "other@example.test" : user.Email,
             EmailConfirmed = scenario != "pending",
@@ -152,16 +207,12 @@ public sealed class EmailConfirmationServiceTests
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var role = new ApplicationRole();
         db.Attach(role);
-        var service = scope.ServiceProvider.GetRequiredService<IEmailConfirmationService>();
-        var result = await service.ConfirmAsync(user.Id, code, TestContext.Current.CancellationToken);
+        var service = scope.ServiceProvider.GetRequiredService<IAccountActivationService>();
+        var result = await service.ActivateAsync(user.Id, code, Password, TestContext.Current.CancellationToken);
 
-        if (scenario == "confirmed")
+        if (scenario is "pending" or "unknownError")
         {
-            Assert.True(result.IsSuccess);
-        }
-        else if (scenario is "pending" or "unknownError")
-        {
-            Assert.Equal(EmailConfirmationErrors.Failed, result.Error);
+            Assert.Equal(AccountActivationErrors.Failed, result.Error);
         }
         else
         {
@@ -179,13 +230,14 @@ public sealed class EmailConfirmationServiceTests
         services.AddScoped(_ => new ApplicationUser
         {
             Email = "user@example.test",
+            RegistrationExpiresAtUtc = DateTimeOffset.UtcNow.AddDays(1),
             SecurityStamp = Guid.NewGuid().ToString()
         });
         services.AddScoped<ControlledManager>();
         services.AddScoped<UserManager<ApplicationUser>>(sp => sp.GetRequiredService<ControlledManager>());
     }
 
-    // Keep Identity's real token verification and ConfirmEmailAsync. Control only reads and writes.
+    // Keep Identity's real token verification and AddPasswordAsync. Control only reads and writes.
     private sealed class ControlledManager(
         IUserStore<ApplicationUser> store, IOptions<IdentityOptions> options,
         IPasswordHasher<ApplicationUser> hasher, IEnumerable<IUserValidator<ApplicationUser>> validators,

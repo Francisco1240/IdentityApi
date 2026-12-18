@@ -26,15 +26,15 @@ Passwords must contain 15 to 128 Unicode scalar values (code points, not UTF-16 
 
 **Pending before production — common and compromised passwords.** Add a second `IPasswordValidator<ApplicationUser>` that compares the full password against a maintained blocklist during registration and password changes. Document the source, license and refresh process. Include breached passwords and at least 3,000 frequent values compatible with the length policy. Preserve the native hasher and avoid logging passwords or hashes. This check is not implemented. See [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html#passwordver) and [OWASP ASVS 6.2.4 and 6.2.12](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x15-V6-Authentication.md).
 
-WebApi retains controller infrastructure, ApiController error mapping, ProblemDetails, exception handling, Swagger, Serilog, OpenTelemetry and health checks. UsersController exposes registration, email confirmation and confirmation email resend. Swagger is available in Development, with no sample CRUD operations.
+WebApi retains controller infrastructure, ApiController error mapping, ProblemDetails, exception handling, Swagger, Serilog, OpenTelemetry and health checks. UsersController exposes registration, activation and activation email resend. Swagger is available in Development, with no sample CRUD operations.
 
 RequireUniqueEmail is enabled. Identity validates Email and checks its normalized value; PostgreSQL enforces uniqueness through EmailIndex after the new migration is applied. AllowedUserNameCharacters is empty to disable the default ASCII whitelist, which otherwise rejects valid email characters such as apostrophes and international characters. The native user validator still rejects blank usernames and validates email; this does not enforce UserName = Email or verify mailbox ownership. The RegisterUser use case sets UserName = Email.
 
 ## RegisterUser application use case
 
-Application defines IUserRegistrationService, RegisterUserCommand, RegisterUserCommandHandler, RegisterUserResponse and RegistrationErrors. The scoped Persistence implementation calls UserManager.CreateAsync with Email and UserName set to the same trimmed email. The internal response contains only UserId. Registration leaves the email unconfirmed and does not assign roles or authenticate. Identity receives the unchanged password and handles validation, normalization and hashing.
+`RegisterUserCommand` receives only an email address. Application trims the address and enforces the 256 UTF-16 unit limit. Persistence sets UserName and Email to that address and calls `UserManager.CreateAsync(user)` without a password. The pending account has no password hash, roles or session. Only the internal response contains the user ID.
 
-The handler validates required inputs and the email storage limit of 256 UTF-16 units. It preserves whitespace inside passwords, including all-space passwords allowed by the configured policy. It returns the adapter result unchanged, preserving ValidationResult error collections. RegisterUserCommand is a class with a safe ToString; Password is excluded from System.Text.Json serialization and debugger property expansion. Neither handler nor adapter logs inputs or Identity descriptions. Do not log commands using arbitrary reflection/destructuring, which can still access their properties.
+Registration does not modify active accounts or extend live registrations. An expired, managed, passwordless registration can be renewed by registering again. Renewal rotates the security stamp and updates the expiry in one optimistic write. After cleanup a fresh registration gets a new ID. Resend never renews an account.
 
 The adapter maps recognized Identity error codes to fixed Application-owned messages, deduplicates equivalent validation errors, and returns Conflict for existing accounts. Precedence is unknown failure, validation errors, then conflict; ValidationResult never mixes conflict and validation types. An empty or unrecognized failed IdentityResult becomes Registration.Failed (Failure). PostgreSQL unique violations are translated only for EmailIndex and UserNameIndex, and the rejected entity is detached so a later save cannot retry it. Other infrastructure exceptions propagate to the existing global error handler. No generic repository, unit of work, separate mapper interface or additional package is introduced.
 
@@ -42,7 +42,7 @@ Cancellation is checked before registration starts. UserManager.CreateAsync has 
 
 ### POST /api/users/register
 
-Send `application/json` with required string fields `email` and `password` over HTTPS. Both fields are write-only in OpenAPI. The DTO accepts JSON input and excludes both values from default JSON output and string formatting. Keep credentials out of URLs, request logging and telemetry.
+Send only `{"email":"person@example.test"}` as JSON over HTTPS. Unknown members, including the former `password` field, produce a sanitized 400. Email is write-only. Keep request bodies, credentials and links out of diagnostics.
 
 | HTTP | Meaning |
 | --- | --- |
@@ -51,19 +51,19 @@ Send `application/json` with required string fields `email` and `password` over 
 | 415 | Unsupported content type. |
 | 500 | Unexpected failure or `Registration.Failed`. The client receives generic ProblemDetails. |
 
-Responses use `Cache-Control: no-store`. The controller dispatches the command without checking account existence first. Password validation precedes duplicate detection. Only `Registration.AccountAlreadyExists` is mapped to the same 204 as a successful registration. Keep access restricted until activation and timing risks are addressed.
+Responses use `Cache-Control: no-store`. The controller maps `Registration.AccountAlreadyExists` to the same 204 as success. Keep access restricted while timing and delivery protections are pending.
 
 ## User request limits (Phase 4.5.1)
 
-ASP.NET Core applies two concurrency limits and a sliding window per endpoint and peer IP before MVC. Invalid requests also consume IP permits. There is no waiting queue. The three POST routes share 32 simultaneous requests, of which at most 4 may be registrations. Both health checks bypass these limits.
+ASP.NET Core applies two concurrency limits and a sliding window per endpoint and peer IP before MVC. Invalid requests also consume IP permits. There is no waiting queue. The three POST routes share 32 simultaneous requests, with separate caps of 4 registrations and 4 activations. Both health checks bypass these limits.
 
 | POST route | RateLimiting section | PermitLimit | WindowMinutes |
 | --- | --- | ---: | ---: |
 | `/api/users/register` | Register | 5 | 15 |
 | `/api/users/resend-confirmation` | ResendConfirmation | 10 | 15 |
-| `/api/users/confirm-email` | ConfirmEmail | 30 | 5 |
+| `/api/users/activate` | ActivateAccount | 30 | 5 |
 
-Set positive integer limits under `RateLimiting` in appsettings.json or override individual settings with environment variables such as `RateLimiting__Register__PermitLimit`. Windows use one segment per minute and accept 1–1440 minutes. `MaxConcurrentRegistrations` must not exceed `MaxConcurrentRequests`. Invalid limits prevent startup. Restart to apply changes.
+Set positive integer limits under `RateLimiting` in appsettings.json or override individual settings with environment variables such as `RateLimiting__Register__PermitLimit`. Windows use one segment per minute and accept 1–1440 minutes. `MaxConcurrentRegistrations` and `MaxConcurrentActivations` must not exceed `MaxConcurrentRequests`. Invalid limits prevent startup. Restart to apply changes.
 
 All three routes can return sanitized `application/problem+json` with `Cache-Control: no-store` before their normal responses.
 
@@ -75,28 +75,28 @@ Limits are local to each process and reset on restart. IPv4-mapped IPv6 peers sh
 ### Phase 4.5 roadmap
 
 1. **4.5.1 — HTTP protection** (implemented). Bound public requests independently of account state.
-2. **4.5.2 — Secure activation.** Verify mailbox ownership before establishing the effective password. Prevent credential replacement through link reuse and define pending-account expiry before enabling sign-in.
+2. **4.5.2 — Secure activation** (implemented). Verify mailbox ownership before establishing the effective password. Prevent credential replacement through link reuse and define pending-account expiry before enabling sign-in.
 3. **4.5.3 — Transactional email scheduling.** Persist the finalized registration flow and its confirmation job atomically in PostgreSQL using a specialized outbox.
 4. **4.5.4 — Background delivery.** Process jobs through a scoped consumer hosted by a BackgroundService, with recoverable reservations.
 5. **4.5.5 — Delivery safeguards.** Add recipient cooldowns, quotas, bounded retries and cleanup.
 6. **4.5.6 — Deployment checks.** Verify trusted proxies, telemetry, load and residual timing differences.
 7. **4.5.7 — Recovery and release verification.** Exercise restarts and concurrency and document delivery guarantees.
 
-## Email confirmation
+## Account activation (Phase 4.5.2)
 
-Persistence uses the ASP.NET Core shared framework and registers Identity's default token providers. `UserManager` can generate and validate email confirmation tokens with the native Data Protection provider. Its default lifetime is 24 hours. Tokens are bound to the user ID, purpose and security stamp. Rotating the stamp invalidates existing tokens. Generating another token does not revoke earlier ones. Identity persists the confirmation flag in the existing `EmailConfirmed` column without storing individual confirmation tokens.
+Identity uses the native Data Protection provider with purpose `IdentityApi.AccountActivation.v1`. Links expire after 24 hours or at the end of the pending registration, whichever comes first. Multiple links may coexist until activation. The previous confirmation purpose cannot authorize password creation.
 
 `SignIn.RequireConfirmedEmail` is enabled for future sign-in checks. A future sign-in implementation must enforce the policy. Authentication has no HTTP endpoints yet.
 
-### POST /api/users/confirm-email
+### POST /api/users/activate
 
-The frontend reads `userId` (UUID) and `code` from the confirmation link fragment and sends both unchanged in a JSON body over HTTPS. Both fields are write-only in OpenAPI. Keep them out of API URLs, logs and analytics.
+This replaces `/api/users/confirm-email`. The frontend reads `userId` (UUID) and `code` from the URL fragment, removes it from browser history, collects a new password and submits all three fields (`userId`, `code`, `password`) as write-only JSON over HTTPS. A GET must never activate the account. The canonical unpadded Base64Url code is limited to 4,096 characters.
 
-A valid link returns an empty 204, including repeated confirmations while the token remains valid. Malformed, expired and wrong-user codes and unknown accounts return the same 400 ProblemDetails with `EmailConfirmation.InvalidCode`. JSON binding errors receive a sanitized 400. Unsupported media types return 415 and internal failures return a generic 500. Responses use `Cache-Control: no-store`.
+The first successful activation returns an empty 204 without signing in. Missing accounts, ineligible accounts, malformed, expired, wrong-purpose or consumed links return the same 400 `AccountActivation.InvalidLink`. Password errors (`Registration.PasswordRequired`, `Registration.PasswordTooShort`, `Registration.PasswordTooLong`) are returned only after validating the link. Correct the password and retry with the same link. Malformed JSON returns a sanitized 400. Unsupported media types return 415 and unexpected failures return 500.
 
-Mediator dispatches `ConfirmEmailCommand` with the user ID and a code containing the UTF-8 bytes of the native token encoded as unpadded Base64Url. The handler delegates to the scoped `IEmailConfirmationService` in Persistence and returns a non-generic `Result`. The adapter limits the encoded input to 4,096 characters and requires canonical encoding. Missing accounts, malformed codes and invalid or expired tokens produce the same validation error, `EmailConfirmation.InvalidCode`. Never log the command payload, code or decoded token.
+`ActivateAccountCommand` delegates to the scoped `IAccountActivationService`. After verifying the token, the adapter sets EmailConfirmed, clears the expiry in memory and calls `AddPasswordAsync`. Identity validates and hashes the unchanged password, rotates the security stamp and persists the entire transition in one EF update guarded by ConcurrencyStamp. Failed writes are detached. A concurrent winner invalidates every outstanding link. Replaying an activation cannot replace the password.
 
-Identity verifies the token before confirming the account. A repeat request must still present a valid token and performs no second write. After a concurrency failure, the adapter detaches the failed update, reloads the account and verifies the token again. Only a confirmed account with the same email can yield success. An unresolved write conflict or an unexpected Identity error returns `EmailConfirmation.Failed`. Store exceptions propagate after cleanup.
+`Registration` settings are validated at startup. `LifetimeDays` defaults to 7 (1–365), `CleanupIntervalHours` to 24 (1–168) and `CleanupBatchSize` to 100 (1–1000). Expiry is checked during activation and delivery even before physical deletion. The worker runs after each interval and deletes expired, unconfirmed, passwordless preregistrations in batches, excluding users with roles, claims, external logins or stored tokens. Failures are retried on the next interval.
 
 WebApi sets the Data Protection application name to `IdentityApi`. Outside Compose, omitting `DataProtection:KeysPath` uses the framework's default key storage. Compose mounts the dedicated keys volume at `/var/identityapi/keys` and sets `DataProtection__KeysPath` to its `ring` subdirectory. On first mount, a new volume inherits the directory prepared in the image for `APP_UID` with mode `0700`. Keep the volume across API replacements. Losing the keys invalidates outstanding tokens.
 
@@ -104,7 +104,7 @@ WebApi sets the Data Protection application name to `IdentityApi`. Outside Compo
 
 ## Confirmation email delivery
 
-Application defines `IConfirmationEmailDelivery`. Its scoped implementation in Persistence looks up an unconfirmed account by ID or normalized email through `UserManager.Users`. The read ignores tracked changes and uses only the stored address. Missing or already confirmed accounts return success without sending. For a pending account, Identity generates a native token. The service encodes it as Base64Url and calls `IConfirmationEmailSender`. Repeating delivery leaves the security stamp unchanged, so earlier valid links remain usable until expiration or invalidation.
+Application defines `IConfirmationEmailDelivery`. Its scoped implementation in Persistence looks up an unconfirmed, passwordless account with a future registration expiry by ID or normalized email through `UserManager.Users`. The read ignores tracked changes and uses only the stored address. Missing, expired, unmanaged or already confirmed accounts return success without sending. For a pending account, Identity generates a native token. The service encodes it as Base64Url and calls `IConfirmationEmailSender`. Repeating delivery leaves the security stamp unchanged, so earlier valid links remain usable until expiration or invalidation.
 
 A 30-second cancellation budget covers lookup, token generation and SMTP. The SMTP timeout runs within the remaining budget. The service checks cancellation before and after native token generation, which has no cancellation parameter. Cancellation supplied directly to the delivery service propagates before acceptance. Other failures return `ConfirmationEmail.DeliveryFailed` without exposing the address, token or internal diagnostics.
 
@@ -118,7 +118,7 @@ For valid input, the handler calls `IConfirmationEmailDelivery.ResendAsync` with
 
 ## Confirmation email transport
 
-Application defines `IConfirmationEmailSender`. WebApi provides a scoped MailKit adapter that accepts one recipient, a user ID and an already encoded confirmation code. It creates text and HTML alternatives with the same link. The link uses the configured frontend URL and a fragment containing `userId` and `code`. The sender never derives the URL from request headers. The development URL `http://localhost:5173/confirm-email` is a placeholder for a future frontend.
+Application defines `IConfirmationEmailSender`. WebApi provides a scoped MailKit adapter that accepts one recipient, a user ID and an already encoded confirmation code. It creates text and HTML alternatives with the same link. The link uses the configured frontend URL and a fragment containing `userId` and `code`. The sender never derives the URL from request headers. The development URL `http://localhost:5173/activate` is a placeholder for a future frontend.
 
 WebApi validates both options sections at startup without contacting SMTP. Configure the following keys through environment variables or the appropriate secret store. The production defaults deliberately leave the address, URL and SMTP host unset.
 
@@ -198,6 +198,10 @@ RemoveSampleDomain was validated and applied to the local IdentityApi developmen
 
 `20261213054939_RequireUniqueEmail` changes only EmailIndex to a unique index on NormalizedEmail; Down restores the non-unique index. Its SQL was reviewed and applied transactionally to IdentityApiDb on 2026-12-13 after confirming the three prior history entries and zero duplicate non-null normalized emails. The unique index was verified, EF reported no pending model changes, and development still contained zero users and roles. The rebuilt API passed Swagger, OpenAPI and both health checks; IdentityApi containers were stopped with their volume preserved and ApiBase unchanged. The transaction will fail on duplicate non-null normalized emails; review and resolve existing duplicates explicitly before application. PostgreSQL still permits multiple NULL values: RequireUniqueEmail enforces a supplied valid email through UserManager, while direct database writes can bypass that application validation. The migration does not alter or delete account data.
 
+`20261217223924_PendingRegistrationExpiry` adds a nullable UTC expiry and a partial index. It leaves all existing accounts unchanged. A null expiry excludes a user from activation, renewal, delivery and cleanup. Retire old confirmation endpoints and update the frontend, `Email__ConfirmationUrl` and rate limit settings together. Do not run mixed versions during cutover.
+
+For existing unconfirmed accounts, review their origin before deployment. The previous schema has no reliable marker for public preregistrations. Back up the database and separately authorize [the targeted conversion](Persistence/Scripts/ConvertLegacyRegistration.sql) only for verified legacy preregistrations. It clears their old password hash, rotates both stamps and sets a new expiry. Supply the configured lifetime. Check that exactly one row was updated for each reviewed ID and request a fresh link. Leave confirmed accounts and unrelated accounts untouched. Review any potentially compromised historical credentials before enabling sign-in. Rolling back the schema cannot restore discarded passwords.
+
 Before an authorized future application:
 
 1. Inspect the IdentityApi database for data that needs preservation and back it up if necessary.
@@ -205,7 +209,7 @@ Before an authorized future application:
 3. Validate a fresh database and upgrades from InitialCreate and RemoveSampleDomain using the isolated PostgreSQL suite.
 4. Apply the reviewed migration only to IdentityApi in a separately authorized operation.
 
-The existing `identityapi_postgres_data` volume remains intact. Do not delete it, rewrite migration history, manually clear `__EFMigrationsHistory`, or use EnsureCreated. A fresh database applies InitialCreate, RemoveSampleDomain, AddAspNetCoreIdentity and RequireUniqueEmail in order; an existing database advances from its recorded migration.
+The existing `identityapi_postgres_data` volume remains intact. Do not delete it, rewrite migration history, manually clear `__EFMigrationsHistory`, or use EnsureCreated. A fresh database applies InitialCreate, RemoveSampleDomain, AddAspNetCoreIdentity RequireUniqueEmail and PendingRegistrationExpiry in order; an existing database advances from its recorded migration.
 
 **Development startup automatically invokes Database.Migrate(). Starting the API in Development can apply every pending migration, including RequireUniqueEmail and AddAspNetCoreIdentity (and the destructive RemoveSampleDomain on older databases).** Production does not apply migrations automatically. Schema deployment must be explicit there. Readiness checks connectivity, not migration compatibility.
 
@@ -214,7 +218,7 @@ The local EF tool is pinned in `.config/dotnet-tools.json`. To scaffold or scrip
 SQL review command (after building, with the temporary Production environment and dummy connection configured):
 
 ```sh
-dotnet ef migrations script AddAspNetCoreIdentity RequireUniqueEmail --project Persistence --startup-project WebApi --configuration Release --no-build
+dotnet ef migrations script RequireUniqueEmail PendingRegistrationExpiry --project Persistence --startup-project WebApi --configuration Release --no-build
 ```
 
 ## Running Compose after migration approval
@@ -252,30 +256,34 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 134 cases:
+The Docker-free suite has 140 cases:
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
 | Domain.UnitTests | 3 | Result contracts, defensive validation copies, Error equality |
-| User request limits | 11 | IP and endpoint isolation, concurrency, health independence, body limits, startup validation and rejection privacy |
+| User request limits | 13 | IP and endpoint isolation, concurrency, health independence, body limits, startup validation and rejection privacy |
 | Application.UnitTests | 9 | Scoped ISender dispatch, input validation, delivery only after success, result preservation despite cancellation or delivery failure, and safe command formatting/serialization |
 | ResendEmailConfirmation handler | 7 | Validation before lookup, trimmed Unicode email, uniform results, failure tracing, caller cancellation and command privacy |
 | HTTP logging | 12 | Safe route templates, sanitized binding errors, payload/query exclusion, generic errors and fallback, correlation, host isolation, levels, properties and scopes |
 | HTTP registration | 4 | Uniform 204, validation order, sanitized failures, cache policy, credential privacy and OpenAPI |
-| HTTP email confirmation | 3 | Repeatable 204, uniform invalid-link errors, cache policy, token privacy and OpenAPI |
+| HTTP activation | 3 | Single-use 204, uniform invalid-link errors, cache policy, credential privacy and OpenAPI |
 | HTTP confirmation email resend | 4 | Uniform 204, validation errors, request cancellation, cache policy, address privacy and OpenAPI |
 | HTTP error mapping | 9 | Five client error mappings, multiple validation errors, sanitized server failures, trace correlation and log checks |
 | Health checks | 7 | Liveness independence, readiness and native 503 responses, logging levels and correlation |
-| HTTP telemetry | 3 | Incoming context propagation, Serilog correlation, HTTP error span privacy, native HTTP/runtime metrics |
+| HTTP and database telemetry | 4 | Incoming context propagation, Serilog correlation, HTTP and Npgsql error privacy, native HTTP/runtime metrics |
 | Identity composition/model | 2 | Scoped managers/stores/context, Guid keys, unique email index and snapshot consistency without a database connection |
 | Identity policies | 8 | ASCII/Unicode length boundaries, spaces, native hashing, unique-email option and unrestricted username character set |
 | Email confirmation tokens | 5 | Native provider and lifetime, tampering, user/purpose/stamp binding, expiration and key persistence across isolated hosts |
-| ConfirmEmail command and service | 17 | Input validation, safe serialization, cancellation, Mediator dispatch, token checks on repeated requests, conflict resolution and failed update cleanup |
+| ActivateAccount command and service | 22 | Input validation, safe serialization, Mediator dispatch, expiry, password retry, replay prevention, conflicts and failed write cleanup |
 | Confirmation email transport | 13 | Startup validation, loopback SMTP, MIME links, SMTPUTF8, TLS enforcement, rejection privacy, timeout, cancellation and input safety |
 | Confirmation email delivery | 2 | Scoped registration, empty identifiers, cancellation before lookup and sanitized store failure |
-| Registration adapter | 15 | Safe error translation, multiple errors and precedence, duplicate insert cleanup, unrelated exception propagation, response shape and cancellation |
+| Registration adapter | 13 | Safe error translation, multiple errors and precedence, duplicate insert cleanup, unrelated exception propagation, response shape and cancellation |
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
+
+### Historical validation before Phase 4.5.2
+
+The following results describe the previous registration and repeatable confirmation contracts. They do not validate the new activation flow.
 
 **Historical baseline before Phase 4.5.1.** All 152 tests passed in one Release run, including 123 Docker-free cases and 29 PostgreSQL cases using Testcontainers. No tests failed or were skipped. The 13 SMTP cases use temporary loopback listeners and send no external mail.
 
@@ -295,7 +303,9 @@ Separate checks used the built API image and an isolated Mailpit instance with s
 
 Separate Compose validation confirmed that the API ran as UID 1654 with mode `0700` on the key directory and `0600` on the key file. After the API container was recreated with the same volume, the native provider accepted a previously issued token and rejected it after the security stamp changed.
 
-The 29 tests under `Category=PostgreSql` include 16 cases covering migrations, readiness recovery, telemetry, Identity stores, roles, password policies and email uniqueness. One HTTP case checks registration and duplicate responses plus the same password error before and after account creation. Five cases exercise RegisterUser through Mediator and the real PostgreSQL stores. They cover international email registration, confirmation using the code captured by a recording sender, duplicate detection, invalid inputs, concurrent registration and persistence after delivery failure. One case rotates the security stamp, rejects the old token and verifies a successful confirmation from a separate database scope. Three more exercise ConfirmEmail through Mediator, covering repeated requests, stamp changes across scopes, unknown accounts, wrong-user tokens and concurrent writes.
+### Current PostgreSQL test coverage
+
+The isolated PostgreSQL tests cover migrations, cleanup, readiness, telemetry, Identity and uniqueness. Registration and activation cases check rejection of the old payload, passwordless creation, duplicate handling, expiry and renewal, password validation, single-use links and concurrent activations with different passwords. Run them against disposable databases before deployment.
 
 Three PostgreSQL delivery tests use a recording sender to verify the stored recipient, repeated token validity without writes, skipped deliveries, sanitized sender failures and cancellation. They dispatch resend through Mediator for pending, confirmed and missing accounts and simulate sender failure. A separate local check with a stalled SMTP server verified that the 30-second delivery budget included time spent waiting for PostgreSQL.
 
@@ -339,7 +349,11 @@ OTEL_EXPORTER_OTLP_TIMEOUT=5000
 
 Use a real receiver and external secrets for any OTLP authentication headers. Compose does not automatically forward these settings from the host or .env. An explicit absolute HTTP(S) endpoint is required when enabled; backend reachability is not an API readiness dependency. SDK sampling, batching and timeouts apply.
 
-Incoming HTTP error spans omit `url.path` and `url.query` while retaining the matched route template and HTTP status. Other HTTP spans may contain URLs and Npgsql spans may contain SQL and exception details. Do not log credentials, request bodies, authorization headers or personal data. Keep sensitive-data logging disabled and review telemetry retention and access. Tests do not validate an OTLP receiver or outgoing network calls.
+Incoming HTTP error spans omit `url.path` and `url.query` while retaining the matched route template and HTTP status. Other HTTP spans may contain URLs. Npgsql spans omit `db.query.text` before export. Exception events receive safe message and stack placeholders at creation. Error status descriptions are sanitized while preserving the exception type, SQLSTATE when available, timing and trace correlation.
+
+EF Core's default `SaveChangesFailed` log includes the exception twice, as an object and as formatted text. ApplicationDbContext replaces only that event with a structured Serilog error containing the underlying exception type and SQLSTATE when available. Optimistic concurrency keeps its separate EF diagnostic. Keep sensitive-data logging disabled. Other EF diagnostics can contain SQL, so parameterize commands and keep credentials and personal data out of SQL literals, tags and logs.
+
+The PostgreSQL regression test forces an activation write to fail and checks rollback, the HTTP response, structured logs and spans in process. Verify the deployed OTLP receiver and its retention and access controls separately.
 
 ## Health and production limitations
 
@@ -351,7 +365,7 @@ Registration waits for one delivery attempt, so SMTP latency affects response ti
 
 **Account enumeration and abuse.** IP and concurrency limits reduce request volume. New registrations still wait for SMTP while duplicates skip delivery. Resend requests for pending accounts can wait up to the 30-second delivery budget. Missing and confirmed accounts skip SMTP. Before public exposure, mitigate and measure timing differences, protect normalized recipients regardless of account state and enforce cooldowns and delivery quotas without logging addresses.
 
-**Confirmation links.** The frontend is still pending. Serve it over HTTPS and remove the fragment from browser history after reading it. Keep the link and request body out of analytics, proxy logs and traces. A valid link remains reusable until expiration or invalidation. Before public exposure, limit confirmation attempts and measure timing differences between invalid links and missing accounts.
+**Activation links.** The frontend is still pending. Use HTTPS and keep fragments and request bodies out of analytics, proxy logs and traces. Measure timing differences between invalid links and missing accounts before public exposure.
 
 Delivery failure flags require an active trace. Verify telemetry redaction and monitoring in the deployed environment. Local checks did not include an external OTLP collector.
 

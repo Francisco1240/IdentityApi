@@ -195,6 +195,9 @@ namespace Persistence.Migrations
                     b.Property<bool>("PhoneNumberConfirmed")
                         .HasColumnType("boolean");
 
+                    b.Property<DateTimeOffset?>("RegistrationExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("SecurityStamp")
                         .HasColumnType("text");
 
@@ -214,6 +217,9 @@ namespace Persistence.Migrations
                     b.HasIndex("NormalizedUserName")
                         .IsUnique()
                         .HasDatabaseName("UserNameIndex");
+
+                    b.HasIndex("RegistrationExpiresAtUtc")
+                        .HasFilter("\"RegistrationExpiresAtUtc\" IS NOT NULL");
 
                     b.ToTable("AspNetUsers", (string)null);
                 });

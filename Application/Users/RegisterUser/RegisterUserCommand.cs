@@ -4,12 +4,10 @@ using System.Text.Json.Serialization;
 
 namespace Application.Users.RegisterUser;
 
-public sealed class RegisterUserCommand(string? email, string? password) : ICommand<RegisterUserResponse>
+public sealed class RegisterUserCommand(string? email) : ICommand<RegisterUserResponse>
 {
-    public string? Email { get; } = email;
-
     [JsonIgnore, DebuggerBrowsable(DebuggerBrowsableState.Never)]
-    public string? Password { get; } = password;
+    internal string? Email { get; } = email;
 
     public override string ToString() => nameof(RegisterUserCommand);
 }

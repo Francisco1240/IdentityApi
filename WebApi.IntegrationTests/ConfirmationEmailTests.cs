@@ -18,7 +18,7 @@ namespace WebApi.IntegrationTests;
 public sealed class ConfirmationEmailTests
 {
     private const string Recipient = "josé@example.test";
-    private const string LocalUrl = "http://localhost:5173/confirm-email";
+    private const string LocalUrl = "http://localhost:5173/activate";
     private readonly CaptureSink _logs = new();
 
     private IHost CreateHost(int port, bool production = false, string? setting = null, string? value = null)

@@ -1,17 +1,17 @@
 using Domain.Shared;
 
-namespace Application.Users.ConfirmEmail;
+namespace Application.Users.ActivateAccount;
 
-public static class EmailConfirmationErrors
+public static class AccountActivationErrors
 {
     public static readonly Error InvalidCode = new(
-        "EmailConfirmation.InvalidCode",
-        "The confirmation link is invalid or has expired.",
+        "AccountActivation.InvalidLink",
+        "The activation link is invalid or has expired.",
         ErrorType.Validation);
 
     public static readonly Error Failed = new(
-        "EmailConfirmation.Failed",
-        "Email confirmation could not be completed.",
+        "AccountActivation.Failed",
+        "Account activation could not be completed.",
         ErrorType.Failure);
 
     public static ValidationResult InvalidLink() => ValidationResult.WithErrors([InvalidCode]);

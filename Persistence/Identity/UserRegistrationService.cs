@@ -3,16 +3,17 @@ using Application.Users.RegisterUser;
 using Domain.Shared;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using Npgsql;
 
 namespace Persistence.Identity;
 
-internal sealed class UserRegistrationService(UserManager<ApplicationUser> users, ApplicationDbContext context)
+internal sealed class UserRegistrationService(UserManager<ApplicationUser> users, ApplicationDbContext context,
+    TimeProvider clock, IOptions<RegistrationOptions> settings)
     : IUserRegistrationService
 {
     public async Task<Result<RegisterUserResponse>> RegisterAsync(
         string email,
-        string password,
         CancellationToken cancellationToken)
     {
         // UserManager.CreateAsync has no CancellationToken parameter. Do not report cancellation
@@ -22,13 +23,14 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
         var user = new ApplicationUser
         {
             UserName = email,
-            Email = email
+            Email = email,
+            RegistrationExpiresAtUtc = clock.GetUtcNow().AddDays(settings.Value.LifetimeDays)
         };
 
         IdentityResult result;
         try
         {
-            result = await users.CreateAsync(user, password);
+            result = await users.CreateAsync(user);
         }
         catch (DbUpdateException exception) when (IsDuplicateAccount(exception))
         {
@@ -42,7 +44,35 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
             return Result.Success(new RegisterUserResponse(user.Id));
         }
 
-        return TranslateFailure(result);
+        var failure = TranslateFailure(result);
+        if (failure.Error != RegistrationErrors.AccountAlreadyExists)
+            return failure;
+
+        // Identity's duplicate checks can leave the stored user tracked in this scope.
+        var existing = await users.FindByEmailAsync(email);
+        var now = clock.GetUtcNow();
+        if (existing is null || existing.EmailConfirmed || existing.PasswordHash is not null ||
+            existing.RegistrationExpiresAtUtc is null || existing.RegistrationExpiresAtUtc > now)
+            return failure;
+
+        cancellationToken.ThrowIfCancellationRequested();
+        IdentityResult? renewed = null;
+        try
+        {
+            existing.RegistrationExpiresAtUtc = now.AddDays(settings.Value.LifetimeDays);
+            renewed = await users.UpdateSecurityStampAsync(existing);
+        }
+        finally
+        {
+            if (renewed?.Succeeded != true)
+                context.Entry(existing).State = EntityState.Detached;
+        }
+
+        if (renewed.Succeeded)
+            return Result.Success(new RegisterUserResponse(existing.Id));
+
+        return renewed.Errors.ToArray() is [{ Code: "ConcurrencyFailure" }]
+            ? failure : Result.Failure<RegisterUserResponse>(RegistrationErrors.Failed);
     }
 
     private static bool IsDuplicateAccount(DbUpdateException exception)
@@ -80,8 +110,6 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
 
     private static Error TranslateErrorCode(string code) => code switch
     {
-        "PasswordTooShort" => RegistrationErrors.PasswordTooShort,
-        "PasswordTooLong" => RegistrationErrors.PasswordTooLong,
         "InvalidEmail" or "InvalidUserName" => RegistrationErrors.InvalidEmail,
         "DuplicateEmail" or "DuplicateUserName" => RegistrationErrors.AccountAlreadyExists,
         _ => RegistrationErrors.Failed

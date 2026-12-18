@@ -30,8 +30,6 @@ public sealed class UserRegistrationServiceTests
     }
 
     [Theory]
-    [InlineData("PasswordTooShort", "Registration.PasswordTooShort", ErrorType.Validation)]
-    [InlineData("PasswordTooLong", "Registration.PasswordTooLong", ErrorType.Validation)]
     [InlineData("InvalidEmail", "Registration.InvalidEmail", ErrorType.Validation)]
     [InlineData("InvalidUserName", "Registration.InvalidEmail", ErrorType.Validation)]
     [InlineData("DuplicateEmail", "Registration.AccountAlreadyExists", ErrorType.Conflict)]
@@ -42,7 +40,7 @@ public sealed class UserRegistrationServiceTests
         using var provider = CreateProvider(IdentityResult.Failed(new IdentityError { Code = code, Description = "internal-sensitive-details" }));
         using var scope = provider.CreateScope();
         var result = await scope.ServiceProvider.GetRequiredService<IUserRegistrationService>()
-            .RegisterAsync("user@example.test", "synthetic pass phrase", CancellationToken.None);
+            .RegisterAsync("user@example.test", CancellationToken.None);
         Assert.True(result.IsFailure);
         var error = result is IValidationResult validation ? Assert.Single(validation.Errors) : result.Error;
         Assert.Equal(expectedCode, error.Code);
@@ -57,16 +55,16 @@ public sealed class UserRegistrationServiceTests
         {
             var errors = new List<IdentityError>
             {
-                new() { Code = "InvalidEmail" }, new() { Code = "PasswordTooShort" },
+                new() { Code = "InvalidEmail" },
                 new() { Code = "InvalidEmail" }, new() { Code = "DuplicateEmail" }
             };
             if (unknown) errors.Add(new() { Code = "Unexpected" });
             using var provider = CreateProvider(IdentityResult.Failed(errors.ToArray()));
             using var scope = provider.CreateScope();
             var result = await scope.ServiceProvider.GetRequiredService<IUserRegistrationService>()
-                .RegisterAsync("user@example.test", "synthetic pass phrase", CancellationToken.None);
+                .RegisterAsync("user@example.test", CancellationToken.None);
             if (unknown) Assert.Equal(RegistrationErrors.Failed, result.Error);
-            else Assert.Equal(new[] { RegistrationErrors.InvalidEmail, RegistrationErrors.PasswordTooShort },
+            else Assert.Equal(new[] { RegistrationErrors.InvalidEmail },
                 Assert.IsType<ValidationResult<RegisterUserResponse>>(result).Errors);
         }
     }
@@ -77,7 +75,7 @@ public sealed class UserRegistrationServiceTests
         using var provider = CreateProvider(IdentityResult.Failed());
         using var scope = provider.CreateScope();
         var result = await scope.ServiceProvider.GetRequiredService<IUserRegistrationService>()
-            .RegisterAsync("user@example.test", "synthetic pass phrase", CancellationToken.None);
+            .RegisterAsync("user@example.test", CancellationToken.None);
         Assert.Equal(RegistrationErrors.Failed, result.Error);
     }
 
@@ -90,7 +88,7 @@ public sealed class UserRegistrationServiceTests
         using var provider = CreateProvider(IdentityResult.Success, exception);
         using var scope = provider.CreateScope();
         var result = await scope.ServiceProvider.GetRequiredService<IUserRegistrationService>()
-            .RegisterAsync("user@example.test", "synthetic pass phrase", CancellationToken.None);
+            .RegisterAsync("user@example.test", CancellationToken.None);
         Assert.Equal(RegistrationErrors.AccountAlreadyExists, result.Error);
         Assert.Empty(scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().ChangeTracker.Entries());
     }
@@ -104,7 +102,7 @@ public sealed class UserRegistrationServiceTests
         using var provider = CreateProvider(IdentityResult.Success, exception);
         using var scope = provider.CreateScope();
         var caught = await Assert.ThrowsAsync<DbUpdateException>(() => scope.ServiceProvider.GetRequiredService<IUserRegistrationService>()
-            .RegisterAsync("user@example.test", "synthetic pass phrase", CancellationToken.None));
+            .RegisterAsync("user@example.test", CancellationToken.None));
         Assert.Same(exception, caught);
     }
 
@@ -114,11 +112,13 @@ public sealed class UserRegistrationServiceTests
         using var provider = CreateProvider(IdentityResult.Success);
         using var scope = provider.CreateScope();
         var result = await scope.ServiceProvider.GetRequiredService<IUserRegistrationService>()
-            .RegisterAsync("user@example.test", "synthetic pass phrase", CancellationToken.None);
+            .RegisterAsync("user@example.test", CancellationToken.None);
         var manager = (ControlledUserManager)scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         Assert.True(result.IsSuccess);
         Assert.Equal(manager.Created!.Id, result.Value.UserId);
         Assert.Equal("user@example.test", manager.Created.UserName);
+        Assert.Null(manager.Created.PasswordHash);
+        Assert.True(manager.Created.RegistrationExpiresAtUtc > DateTimeOffset.UtcNow);
         Assert.Equal(manager.Created.Email, manager.Created.UserName);
         Assert.Equal("UserId", Assert.Single(typeof(RegisterUserResponse).GetProperties()).Name);
     }
@@ -129,7 +129,7 @@ public sealed class UserRegistrationServiceTests
         using var provider = CreateProvider(IdentityResult.Success);
         using var scope = provider.CreateScope();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => scope.ServiceProvider.GetRequiredService<IUserRegistrationService>()
-            .RegisterAsync("user@example.test", "synthetic pass phrase", new CancellationToken(true)));
+            .RegisterAsync("user@example.test", new CancellationToken(true)));
         Assert.Null(((ControlledUserManager)scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>()).Created);
     }
 
@@ -142,7 +142,9 @@ public sealed class UserRegistrationServiceTests
     {
         private readonly ApplicationDbContext _context = provider.GetRequiredService<ApplicationDbContext>();
         public ApplicationUser? Created { get; private set; }
-        public override Task<IdentityResult> CreateAsync(ApplicationUser user, string password)
+        public override Task<ApplicationUser?> FindByEmailAsync(string email) => Task.FromResult<ApplicationUser?>(null);
+
+        public override Task<IdentityResult> CreateAsync(ApplicationUser user)
         {
             Created = user;
             if (exception is not null)

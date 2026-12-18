@@ -92,20 +92,20 @@ internal sealed class SmtpConfirmationEmailSender(
         }.Uri.AbsoluteUri;
 
         const string intro = "Hemos recibido una solicitud para crear una cuenta en IdentityApi.";
-        const string notice = "El enlace es válido durante 24 horas. Si no solicitaste esta cuenta, ignora este mensaje.";
+        const string notice = "El enlace dura hasta 24 horas y solo sirve antes de que venza el registro. Si no solicitaste esta cuenta, ignora este mensaje.";
         var body = new BodyBuilder
         {
-            TextBody = $"{intro}\n\nConfirma tu correo electrónico en {url}\n\n{notice}",
+            TextBody = $"{intro}\n\nActiva tu cuenta y establece tu contraseña en {url}\n\n{notice}",
             HtmlBody = $"""
                 <p>{intro}</p>
-                <p><a href="{HtmlEncoder.Default.Encode(url)}">Confirmar correo electrónico</a></p>
+                <p><a href="{HtmlEncoder.Default.Encode(url)}">Activar cuenta y establecer contraseña</a></p>
                 <p>{notice}</p>
                 """
         };
 
         var message = new MimeMessage
         {
-            Subject = "Confirma tu dirección de correo electrónico",
+            Subject = "Activa tu cuenta de IdentityApi",
             Body = body.ToMessageBody()
         };
         message.From.Add(new MailboxAddress(email.FromName, email.FromAddress));

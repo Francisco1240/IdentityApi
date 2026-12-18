@@ -52,8 +52,8 @@ public sealed class ConfirmationEmailDeliveryTests(PostgreSqlFixture fixture)
                 Assert.Equal(saved.Id, message.UserId);
                 var bytes = WebEncoders.Base64UrlDecode(message.Code);
                 Assert.True(WebEncoders.Base64UrlEncode(bytes) == message.Code);
-                Assert.True(await users.VerifyUserTokenAsync(saved, users.Options.Tokens.EmailConfirmationTokenProvider,
-                    UserManager<ApplicationUser>.ConfirmEmailTokenPurpose, Encoding.UTF8.GetString(bytes)));
+                Assert.True(await users.VerifyUserTokenAsync(saved, TokenOptions.DefaultProvider,
+                    "IdentityApi.AccountActivation.v1", Encoding.UTF8.GetString(bytes)));
             }
         });
     }
@@ -121,7 +121,7 @@ public sealed class ConfirmationEmailDeliveryTests(PostgreSqlFixture fixture)
         using var scope = host.Services.CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var email = $"delivery-{Guid.NewGuid():N}@example.test";
-        var user = new ApplicationUser { UserName = email, Email = email };
+        var user = new ApplicationUser { RegistrationExpiresAtUtc = DateTimeOffset.UtcNow.AddDays(1), UserName = email, Email = email };
         Assert.True((await users.CreateAsync(user)).Succeeded);
         try
         {

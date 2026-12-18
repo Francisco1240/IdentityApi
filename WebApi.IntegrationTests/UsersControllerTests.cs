@@ -6,7 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Application.Abstractions.Email;
 using Application.Abstractions.Identity;
-using Application.Users.ConfirmEmail;
+using Application.Users.ActivateAccount;
 using Application.Users.RegisterUser;
 using Domain.Shared;
 using Microsoft.AspNetCore.Identity;
@@ -26,7 +26,7 @@ namespace WebApi.IntegrationTests;
 public sealed class UsersControllerTests
 {
     private const string Route = "/api/users/register";
-    private const string ConfirmationRoute = "/api/users/confirm-email";
+    private const string ConfirmationRoute = "/api/users/activate";
     private const string ResendRoute = "/api/users/resend-confirmation";
     private const string Email = "private@example.test";
     private const string Password = "  synthetic password 🔒  ";
@@ -49,7 +49,7 @@ public sealed class UsersControllerTests
         foreach (var outcome in new[] { Error.None, RegistrationErrors.AccountAlreadyExists, RegistrationErrors.Failed })
         {
             registration.Outcome = outcome;
-            var payload = new { email = $" {Email} ", password = Password };
+            var payload = new { email = $" {Email} " };
             using var response = await PostWithTrace(client, Route, payload, traces, registration.Id);
             var body = await response.Content.ReadAsStringAsync(Cancellation);
             Assert.True(response.Headers.CacheControl?.NoStore);
@@ -69,21 +69,22 @@ public sealed class UsersControllerTests
         }
 
         Assert.Equal(3, registration.Calls);
-        Assert.True(registration.ReceivedExpectedCredentials);
+        Assert.True(registration.ReceivedExpectedEmail);
         Assert.Equal(registration.Id, Assert.Single(registration.Deliveries));
         AssertSafe(FormatLogs(original), registration.Id);
     }
 
     [Fact]
-    public async Task InvalidRegistration_PreservesOrderedErrorsAndValidatesPasswordBeforeStoreAccess()
+    public async Task Registration_RejectsMissingEmailAndLegacyPassword()
     {
         await using var factory = new ApiFactory();
         using var client = factory.CreateHttpsClient();
         // The real Identity manager has no reachable database in this host.
         using var empty = await client.PostAsJsonAsync(Route, new { }, Cancellation);
-        await AssertErrors(empty, RegistrationErrors.EmailRequired, RegistrationErrors.PasswordRequired);
+        await AssertErrors(empty, RegistrationErrors.EmailRequired);
         using var weak = await client.PostAsJsonAsync(Route, new { email = Email, password = "short" }, Cancellation);
-        await AssertErrors(weak, RegistrationErrors.PasswordTooShort);
+        Assert.Equal(HttpStatusCode.BadRequest, weak.StatusCode);
+        Assert.Contains("Request.Invalid", await weak.Content.ReadAsStringAsync(Cancellation));
     }
 
     [Fact]
@@ -113,23 +114,19 @@ public sealed class UsersControllerTests
         var operation = document.Paths[Route].Operations![HttpMethod.Post];
         Assert.False(string.IsNullOrWhiteSpace(operation.Summary));
         var schema = operation.RequestBody!.Content!["application/json"].Schema!;
-        Assert.Equal(new[] { "email", "password" }, schema.Required!.Order());
+        Assert.Equal("email", Assert.Single(schema.Required!));
+        Assert.False(schema.AdditionalPropertiesAllowed);
         Assert.True(schema.Properties!["email"].WriteOnly);
-        var password = schema.Properties["password"];
-        Assert.True(password.WriteOnly);
-        Assert.Equal("password", password.Format);
-        Assert.Equal(15, password.MinLength);
-        Assert.Equal(128, password.MaxLength);
         Assert.Equal(new[] { "204", "400", "413", "415", "429", "500" }, operation.Responses!.Keys.Order());
         Assert.True(operation.Responses["204"].Content is null or { Count: 0 });
 
-        var request = new RegisterUserRequest { Email = Email, Password = Password };
+        var request = new RegisterUserRequest { Email = Email };
         Assert.Equal("{}", JsonSerializer.Serialize(request));
         Assert.Equal(nameof(RegisterUserRequest), request.ToString());
     }
 
     [Fact]
-    public async Task ConfirmEmail_ValidLinkReturnsEmpty204TwiceWithoutExposingTheLink()
+    public async Task ActivateAccount_ValidLinkReturnsEmpty204OnceWithoutExposingTheLink()
     {
         var traces = new CaptureActivities();
         await using var factory = new ApiFactory();
@@ -138,24 +135,23 @@ public sealed class UsersControllerTests
         using var scope = host.Services.CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var account = scope.ServiceProvider.GetRequiredService<ApplicationUser>();
-        var token = await users.GenerateEmailConfirmationTokenAsync(account);
+        var token = await users.GenerateUserTokenAsync(account, TokenOptions.DefaultProvider, "IdentityApi.AccountActivation.v1");
         var code = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(token));
-        var payload = new { userId = account.Id, code };
+        var payload = new { userId = account.Id, code, password = Password };
 
-        for (var attempt = 0; attempt < 2; attempt++)
-        {
-            using var response = await PostWithTrace(client, ConfirmationRoute, payload, traces, account.Id, code, token);
-            Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
-            Assert.True(response.Headers.CacheControl?.NoStore);
-            Assert.Empty(await response.Content.ReadAsByteArrayAsync(Cancellation));
-            Assert.True(account.EmailConfirmed);
-        }
+        using var response = await PostWithTrace(client, ConfirmationRoute, payload, traces, account.Id, code, token);
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+        Assert.Empty(await response.Content.ReadAsByteArrayAsync(Cancellation));
+        Assert.True(account.EmailConfirmed);
+        using var replay = await PostWithTrace(client, ConfirmationRoute, payload, traces, account.Id, code, token);
+        await AssertErrors(replay, AccountActivationErrors.InvalidCode);
 
         AssertSafe(FormatLogs(factory), account.Id, code, token);
     }
 
     [Fact]
-    public async Task ConfirmEmail_InvalidWrongUserUnknownAndExpiredLinks_ReturnTheSameProblem()
+    public async Task ActivateAccount_InvalidWrongUserUnknownAndExpiredLinks_ReturnTheSameProblem()
     {
         await using var factory = new ApiFactory();
         var traces = new CaptureActivities();
@@ -164,17 +160,17 @@ public sealed class UsersControllerTests
         using var scope = host.Services.CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var account = scope.ServiceProvider.GetRequiredService<ApplicationUser>();
-        var token = await users.GenerateEmailConfirmationTokenAsync(account);
+        var token = await users.GenerateUserTokenAsync(account, TokenOptions.DefaultProvider, "IdentityApi.AccountActivation.v1");
         var code = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(token));
         var other = new ApplicationUser { SecurityStamp = Guid.NewGuid().ToString() };
-        var wrongToken = await users.GenerateEmailConfirmationTokenAsync(other);
+        var wrongToken = await users.GenerateUserTokenAsync(other, TokenOptions.DefaultProvider, "IdentityApi.AccountActivation.v1");
         var wrongCode = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(wrongToken));
 
         async Task<JsonObject> InvalidLink(Guid userId, string value)
         {
             using var response = await PostWithTrace(client, ConfirmationRoute, new { userId, code = value },
                 traces, userId, value, token, wrongToken);
-            await AssertErrors(response, EmailConfirmationErrors.InvalidCode);
+            await AssertErrors(response, AccountActivationErrors.InvalidCode);
             Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
             var body = await response.Content.ReadAsStringAsync(Cancellation);
             var problem = JsonNode.Parse(body)!.AsObject();
@@ -193,23 +189,28 @@ public sealed class UsersControllerTests
     }
 
     [Fact]
-    public async Task ConfirmEmail_OpenApiDescribesWriteOnlyBodyAndEmptySuccess()
+    public async Task ActivateAccount_OpenApiDescribesWriteOnlyBodyAndEmptySuccess()
     {
         await using var factory = new ApiFactory();
         var document = factory.Services.GetRequiredService<ISwaggerProvider>().GetSwagger("v1");
         var operation = document.Paths[ConfirmationRoute].Operations![HttpMethod.Post];
         var schema = operation.RequestBody!.Content!["application/json"].Schema!;
-        Assert.Equal(new[] { "code", "userId" }, schema.Required!.Order());
+        Assert.Equal(new[] { "code", "password", "userId" }, schema.Required!.Order());
         Assert.True(schema.Properties!["userId"].WriteOnly);
         Assert.Equal("uuid", schema.Properties["userId"].Format);
         Assert.True(schema.Properties["code"].WriteOnly);
         Assert.Equal(4096, schema.Properties["code"].MaxLength);
+        var password = schema.Properties["password"];
+        Assert.True(password.WriteOnly);
+        Assert.Equal("password", password.Format);
+        Assert.Equal(15, password.MinLength);
+        Assert.Equal(128, password.MaxLength);
         Assert.Equal(new[] { "204", "400", "413", "415", "429", "500" }, operation.Responses!.Keys.Order());
         Assert.True(operation.Responses["204"].Content is null or { Count: 0 });
 
-        var request = new ConfirmEmailRequest { UserId = Guid.NewGuid(), Code = "private-code" };
+        var request = new ActivateAccountRequest { UserId = Guid.NewGuid(), Code = "private-code", Password = Password };
         Assert.Equal("{}", JsonSerializer.Serialize(request));
-        Assert.Equal(nameof(ConfirmEmailRequest), request.ToString());
+        Assert.Equal(nameof(ActivateAccountRequest), request.ToString());
     }
 
     [Fact]
@@ -331,9 +332,9 @@ public sealed class UsersControllerTests
         ApiFactory factory, CaptureActivities traces) =>
         factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
         {
-            EmailConfirmationServiceTests.UseControlledManager(services);
+            AccountActivationServiceTests.UseControlledManager(services);
             // Share the account across requests, keeping the manager and context scoped.
-            services.AddSingleton(new ApplicationUser { Email = Email, SecurityStamp = Guid.NewGuid().ToString() });
+            services.AddSingleton(new ApplicationUser { Email = Email, RegistrationExpiresAtUtc = DateTimeOffset.UtcNow.AddDays(1), SecurityStamp = Guid.NewGuid().ToString() });
             services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(traces));
         }));
 
@@ -374,10 +375,10 @@ public sealed class UsersControllerTests
             });
         });
         using var client = host.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
-        var payload = new { email = Email, password = Password };
+        var payload = new { email = Email };
         using var first = await client.PostAsJsonAsync(Route, payload, Cancellation);
         Assert.Equal(HttpStatusCode.NoContent, first.StatusCode);
-        using var rejected = await PostWithTrace(client, Route, payload, traces, registration.Id);
+        using var rejected = await PostWithTrace(client, Route, new { email = Email, password = Password }, traces, registration.Id);
         Assert.Equal(1, registration.Calls);
         Assert.Equal(HttpStatusCode.TooManyRequests, rejected.StatusCode);
         Assert.True(rejected.Headers.CacheControl?.NoStore);
@@ -412,13 +413,13 @@ public sealed class UsersControllerTests
         public Guid Id { get; } = Guid.NewGuid();
         public Error Outcome { get; set; } = Error.None;
         public int Calls { get; private set; }
-        public bool ReceivedExpectedCredentials { get; private set; } = true;
+        public bool ReceivedExpectedEmail { get; private set; } = true;
         public List<Guid> Deliveries { get; } = [];
 
-        public Task<Result<RegisterUserResponse>> RegisterAsync(string email, string password, CancellationToken token)
+        public Task<Result<RegisterUserResponse>> RegisterAsync(string email, CancellationToken token)
         {
             Calls++;
-            ReceivedExpectedCredentials &= email == Email && password == Password;
+            ReceivedExpectedEmail &= email == Email;
             return Task.FromResult(Outcome == Error.None
                 ? Result.Success(new RegisterUserResponse(Id))
                 : Result.Failure<RegisterUserResponse>(Outcome));

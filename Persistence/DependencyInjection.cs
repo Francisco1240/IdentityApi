@@ -35,6 +35,12 @@ namespace Persistence
                 }
             });
 
+            services.TryAddSingleton(TimeProvider.System);
+            services.AddOptions<RegistrationOptions>().Bind(configuration.GetSection("Registration"))
+                .Validate(o => o.LifetimeDays is >= 1 and <= 365 && o.CleanupIntervalHours is >= 1 and <= 168 &&
+                    o.CleanupBatchSize is >= 1 and <= 1000, "Invalid pending registration settings.")
+                .ValidateOnStart();
+            services.AddScoped<PendingRegistrationCleanup>();
             services.AddDataProtection();
             services.AddIdentityCore<ApplicationUser>(options =>
                 {
@@ -57,7 +63,7 @@ namespace Persistence
             // Replace only password validation, retaining Identity's native password hasher.
             services.Replace(ServiceDescriptor.Scoped<IPasswordValidator<ApplicationUser>, PasswordLengthValidator>());
             services.AddScoped<IUserRegistrationService, UserRegistrationService>();
-            services.AddScoped<IEmailConfirmationService, EmailConfirmationService>();
+            services.AddScoped<IAccountActivationService, AccountActivationService>();
             services.AddScoped<IConfirmationEmailDelivery, ConfirmationEmailDelivery>();
 
             return services;
