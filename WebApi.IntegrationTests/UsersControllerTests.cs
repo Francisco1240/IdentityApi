@@ -41,19 +41,22 @@ public sealed class UsersControllerTests
         await using var host = original.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
         {
             services.AddSingleton<IUserRegistrationService>(registration);
-            services.AddSingleton<IConfirmationEmailDelivery>(registration);
             services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(traces));
         }));
         using var client = host.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
 
-        foreach (var outcome in new[] { Error.None, RegistrationErrors.AccountAlreadyExists, RegistrationErrors.Failed })
+        foreach (var outcome in new[] { Error.None, RegistrationErrors.AccountAlreadyExists, RegistrationErrors.Failed, ConfirmationEmailErrors.SchedulingUnavailable })
         {
             registration.Outcome = outcome;
             var payload = new { email = $" {Email} " };
             using var response = await PostWithTrace(client, Route, payload, traces, registration.Id);
             var body = await response.Content.ReadAsStringAsync(Cancellation);
             Assert.True(response.Headers.CacheControl?.NoStore);
-            if (outcome == RegistrationErrors.Failed)
+            if (outcome == ConfirmationEmailErrors.SchedulingUnavailable)
+            {
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            }
+            else if (outcome == RegistrationErrors.Failed)
             {
                 Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
                 Assert.DoesNotContain(RegistrationErrors.Failed.Code, body);
@@ -68,9 +71,8 @@ public sealed class UsersControllerTests
             }
         }
 
-        Assert.Equal(3, registration.Calls);
+        Assert.Equal(4, registration.Calls);
         Assert.True(registration.ReceivedExpectedEmail);
-        Assert.Equal(registration.Id, Assert.Single(registration.Deliveries));
         AssertSafe(FormatLogs(original), registration.Id);
     }
 
@@ -117,7 +119,7 @@ public sealed class UsersControllerTests
         Assert.Equal("email", Assert.Single(schema.Required!));
         Assert.False(schema.AdditionalPropertiesAllowed);
         Assert.True(schema.Properties!["email"].WriteOnly);
-        Assert.Equal(new[] { "204", "400", "413", "415", "429", "500" }, operation.Responses!.Keys.Order());
+        Assert.Equal(new[] { "204", "400", "413", "415", "429", "500", "503" }, operation.Responses!.Keys.Order());
         Assert.True(operation.Responses["204"].Content is null or { Count: 0 });
 
         var request = new RegisterUserRequest { Email = Email };
@@ -214,29 +216,35 @@ public sealed class UsersControllerTests
     }
 
     [Fact]
-    public async Task ResendConfirmation_DeliveryFailureAndSuccessReturnTheSameEmpty204()
+    public async Task ResendConfirmation_ReportsUnavailableStorageWithoutExposingTheAddress()
     {
         var traces = new CaptureActivities();
         var calls = new List<string>();
-        var delivery = new RegistrationStub
+        var scheduler = new RegistrationStub
         {
             OnResend = (email, _) =>
             {
                 calls.Add(email);
                 return Task.FromResult(calls.Count == 1
                     ? Result.Success()
-                    : Result.Failure(ConfirmationEmailErrors.DeliveryFailed));
+                    : Result.Failure(ConfirmationEmailErrors.SchedulingUnavailable));
             }
         };
         await using var factory = new ApiFactory();
-        await using var host = ResendHost(factory, delivery, traces);
+        await using var host = ResendHost(factory, scheduler, traces);
         using var client = host.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
 
         for (var attempt = 0; attempt < 2; attempt++)
         {
             var payload = new { email = $" {Email} " };
-            using var response = await PostWithTrace(client, ResendRoute, payload, traces, delivery.Id,
-                ConfirmationEmailErrors.DeliveryFailed.Code);
+            using var response = await PostWithTrace(client, ResendRoute, payload, traces, scheduler.Id);
+            if (attempt == 1)
+            {
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+                Assert.True(response.Headers.CacheControl?.NoStore);
+                Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+                continue;
+            }
             Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
             Assert.Empty(await response.Content.ReadAsByteArrayAsync(Cancellation));
             Assert.True(response.Headers.CacheControl?.NoStore);
@@ -245,7 +253,7 @@ public sealed class UsersControllerTests
         }
 
         Assert.Equal(new[] { Email, Email }, calls);
-        AssertSafe(FormatLogs(factory), delivery.Id);
+        AssertSafe(FormatLogs(factory), scheduler.Id);
     }
 
     [Fact]
@@ -264,10 +272,10 @@ public sealed class UsersControllerTests
     }
 
     [Fact]
-    public async Task ResendConfirmation_ClientCancellationReachesDelivery()
+    public async Task ResendConfirmation_ClientCancellationReachesScheduler()
     {
         var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var delivery = new RegistrationStub
+        var scheduler = new RegistrationStub
         {
             OnResend = async (_, token) =>
             {
@@ -277,16 +285,16 @@ public sealed class UsersControllerTests
             }
         };
         await using var factory = new ApiFactory();
-        await using var host = ResendHost(factory, delivery);
+        await using var host = ResendHost(factory, scheduler);
         using var client = host.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
         using var caller = CancellationTokenSource.CreateLinkedTokenSource(Cancellation);
 
         var pending = client.PostAsJsonAsync(ResendRoute, new { email = Email }, caller.Token);
-        var deliveryToken = await started.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancellation);
+        var schedulerToken = await started.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancellation);
         await caller.CancelAsync();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
-        Assert.True(deliveryToken.IsCancellationRequested);
+        Assert.True(schedulerToken.IsCancellationRequested);
     }
 
     [Fact]
@@ -301,7 +309,7 @@ public sealed class UsersControllerTests
         Assert.Equal("email", email.Key);
         Assert.True(email.Value.WriteOnly);
         Assert.Equal("email", email.Value.Format);
-        Assert.Equal(new[] { "204", "400", "413", "415", "429", "500" }, operation.Responses!.Keys.Order());
+        Assert.Equal(new[] { "204", "400", "413", "415", "429", "500", "503" }, operation.Responses!.Keys.Order());
         Assert.True(operation.Responses["204"].Content is null or { Count: 0 });
 
         var request = new ResendEmailConfirmationRequest { Email = Email };
@@ -310,10 +318,10 @@ public sealed class UsersControllerTests
     }
 
     private static WebApplicationFactory<Program> ResendHost(
-        ApiFactory factory, IConfirmationEmailDelivery delivery, CaptureActivities? traces = null) =>
+        ApiFactory factory, IConfirmationEmailScheduler scheduler, CaptureActivities? traces = null) =>
         factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
         {
-            services.AddSingleton(delivery);
+            services.AddSingleton(scheduler);
             if (traces is not null)
                 services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(traces));
         }));
@@ -408,13 +416,12 @@ public sealed class UsersControllerTests
             Assert.False(text.Contains(marker, StringComparison.OrdinalIgnoreCase));
     }
 
-    private sealed class RegistrationStub : IUserRegistrationService, IConfirmationEmailDelivery
+    private sealed class RegistrationStub : IUserRegistrationService, IConfirmationEmailScheduler
     {
         public Guid Id { get; } = Guid.NewGuid();
         public Error Outcome { get; set; } = Error.None;
         public int Calls { get; private set; }
         public bool ReceivedExpectedEmail { get; private set; } = true;
-        public List<Guid> Deliveries { get; } = [];
 
         public Task<Result<RegisterUserResponse>> RegisterAsync(string email, CancellationToken token)
         {
@@ -425,15 +432,9 @@ public sealed class UsersControllerTests
                 : Result.Failure<RegisterUserResponse>(Outcome));
         }
 
-        public Task<Result> SendByIdAsync(Guid userId, CancellationToken token)
-        {
-            Deliveries.Add(userId);
-            return Task.FromResult(Result.Failure(ConfirmationEmailErrors.DeliveryFailed));
-        }
-
         public Func<string, CancellationToken, Task<Result>> OnResend { get; init; } =
             (_, _) => throw new NotSupportedException();
 
-        public Task<Result> ResendAsync(string email, CancellationToken token) => OnResend(email, token);
+        public Task<Result> ScheduleResendAsync(string email, CancellationToken token) => OnResend(email, token);
     }
 }

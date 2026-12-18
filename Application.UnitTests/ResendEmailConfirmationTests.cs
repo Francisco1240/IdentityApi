@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json;
 using Application.Abstractions.Email;
 using Application.Users.RegisterUser;
@@ -10,13 +9,12 @@ namespace Application.UnitTests;
 public sealed class ResendEmailConfirmationTests
 {
     private const string Email = "josé@example.test";
-    private const string FailureTag = "resend_email_confirmation.delivery_failed";
 
     [Fact]
-    public async Task InvalidInput_ReturnsValidationErrorsBeforeDelivery()
+    public async Task InvalidInput_ReturnsValidationErrorsBeforeScheduling()
     {
         var calls = 0;
-        var handler = new ResendEmailConfirmationCommandHandler(new DeliveryStub
+        var handler = new ResendEmailConfirmationCommandHandler(new SchedulerStub
         {
             OnResend = (_, _) =>
             {
@@ -42,56 +40,43 @@ public sealed class ResendEmailConfirmationTests
     }
 
     [Theory]
-    [InlineData("success")]
-    [InlineData("failure")]
-    [InlineData("timeout")]
-    [InlineData("exception")]
-    public async Task ValidInput_AlwaysReturnsSuccessAndOnlyFlagsOperationalFailures(string outcome)
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ValidInput_TrimsEmailAndPreservesSchedulingResult(bool available)
     {
-        var calls = new List<(string Email, CancellationToken Token)>();
-        var handler = new ResendEmailConfirmationCommandHandler(new DeliveryStub
+        var expected = available ? Result.Success() : Result.Failure(ConfirmationEmailErrors.SchedulingUnavailable);
+        var calls = new List<(string, CancellationToken)>();
+        var handler = new ResendEmailConfirmationCommandHandler(new SchedulerStub
         {
             OnResend = (email, token) =>
             {
                 calls.Add((email, token));
-                return outcome switch
-                {
-                    "success" => Task.FromResult(Result.Success()),
-                    "failure" => Task.FromResult(Result.Failure(ConfirmationEmailErrors.DeliveryFailed)),
-                    "timeout" => Task.FromCanceled<Result>(new CancellationToken(true)),
-                    _ => throw new InvalidOperationException($"private SMTP reply for {email}")
-                };
+                return Task.FromResult(expected);
             }
         });
-        using var activity = new Activity("resend").Start();
+
         var cancellation = TestContext.Current.CancellationToken;
-
-        var result = await handler.Handle(new($"  {Email}  "), cancellation);
-
+        Assert.Same(expected, await handler.Handle(new($"  {Email}  "), cancellation));
         Assert.Equal((Email, cancellation), Assert.Single(calls));
-        Assert.True(Assert.IsType<Result>(result).IsSuccess);
-        Assert.Equal(Error.None, result.Error);
-        Assert.Equal(ActivityStatusCode.Unset, activity.Status);
-        Assert.Empty(activity.Events);
-        if (outcome == "success")
-        {
-            Assert.Empty(activity.TagObjects);
-        }
-        else
-        {
-            var tag = Assert.Single(activity.TagObjects);
-            Assert.Equal(FailureTag, tag.Key);
-            Assert.Equal(true, tag.Value);
-        }
     }
 
     [Fact]
-    public async Task CallerCancellation_BeforeOrDuringDeliveryIsPropagatedWithoutFailureTag()
+    public async Task UnexpectedSchedulingFailure_IsNotReportedAsSuccess()
+    {
+        var handler = new ResendEmailConfirmationCommandHandler(new SchedulerStub
+        {
+            OnResend = (_, _) => throw new InvalidOperationException()
+        });
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            handler.Handle(new(Email), TestContext.Current.CancellationToken).AsTask());
+    }
+
+    [Fact]
+    public async Task CallerCancellation_BeforeOrDuringSchedulingIsPropagated()
     {
         using var caller = new CancellationTokenSource();
-        using var activity = new Activity("resend").Start();
         var calls = 0;
-        var handler = new ResendEmailConfirmationCommandHandler(new DeliveryStub
+        var handler = new ResendEmailConfirmationCommandHandler(new SchedulerStub
         {
             OnResend = (_, token) =>
             {
@@ -110,7 +95,6 @@ public sealed class ResendEmailConfirmationTests
             handler.Handle(new(Email), caller.Token).AsTask());
         Assert.Equal(caller.Token, exception.CancellationToken);
         Assert.Equal(1, calls);
-        Assert.Null(activity.GetTagItem(FailureTag));
     }
 
     [Fact]
@@ -121,4 +105,12 @@ public sealed class ResendEmailConfirmationTests
         Assert.Equal("{}", JsonSerializer.Serialize(command));
         Assert.Empty(command.GetType().GetProperties());
     }
+}
+
+internal sealed class SchedulerStub : IConfirmationEmailScheduler
+{
+    public Func<string, CancellationToken, Task<Result>> OnResend { get; init; } =
+        (_, _) => throw new NotSupportedException();
+
+    public Task<Result> ScheduleResendAsync(string email, CancellationToken token) => OnResend(email, token);
 }

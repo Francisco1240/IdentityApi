@@ -14,7 +14,7 @@ public sealed class MediatorCompositionTests
         var services = new ServiceCollection();
         services.AddApplication();
         services.AddScoped<IUserRegistrationService, RegistrationStub>();
-        services.AddScoped<IConfirmationEmailDelivery, DeliveryStub>();
+        services.AddScoped<IConfirmationEmailScheduler, SchedulerStub>();
         services.AddScoped<IAccountActivationService, ConfirmationStub>();
         using var provider = services.BuildServiceProvider(new ServiceProviderOptions
         {
@@ -30,8 +30,7 @@ public sealed class MediatorCompositionTests
         var registration = (RegistrationStub)first.ServiceProvider.GetRequiredService<IUserRegistrationService>();
         Assert.Same(registration.Result, result);
         Assert.Equal(1, registration.Calls);
-        var delivery = (DeliveryStub)first.ServiceProvider.GetRequiredService<IConfirmationEmailDelivery>();
-        Assert.Equal(result.Value.UserId, Assert.Single(delivery.Requests));
+        Assert.True(result.IsSuccess);
         Assert.Throws<InvalidOperationException>(() => provider.GetRequiredService<ISender>());
     }
 }

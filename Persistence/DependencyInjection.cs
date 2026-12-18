@@ -2,6 +2,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.EntityFrameworkCore;
 using Persistence.Identity;
+using Persistence.Email;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Application.Abstractions.Email;
@@ -65,6 +66,7 @@ namespace Persistence
             services.AddScoped<IUserRegistrationService, UserRegistrationService>();
             services.AddScoped<IAccountActivationService, AccountActivationService>();
             services.AddScoped<IConfirmationEmailDelivery, ConfirmationEmailDelivery>();
+            services.AddScoped<IConfirmationEmailScheduler, ConfirmationEmailScheduler>();
 
             return services;
         }

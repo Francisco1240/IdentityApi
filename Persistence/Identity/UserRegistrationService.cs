@@ -1,3 +1,5 @@
+using Application.Abstractions.Email;
+using Persistence.Email;
 using Application.Abstractions.Identity;
 using Application.Users.RegisterUser;
 using Domain.Shared;
@@ -16,31 +18,52 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
         string email,
         CancellationToken cancellationToken)
     {
-        // UserManager.CreateAsync has no CancellationToken parameter. Do not report cancellation
-        // after a successful write, which could cause the caller to retry an already-created account.
         cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            return await CreateOrRenewAsync(email, cancellationToken);
+        }
+        catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+        {
+            ConfirmationEmailScheduler.Record("register", "failed");
+            if (ConfirmationEmailScheduler.IsUnavailable(error))
+                return Result.Failure<RegisterUserResponse>(ConfirmationEmailErrors.SchedulingUnavailable);
+            throw;
+        }
+    }
 
+    private async Task<Result<RegisterUserResponse>> CreateOrRenewAsync(string email, CancellationToken cancellationToken)
+    {
+        var now = clock.GetUtcNow();
         var user = new ApplicationUser
         {
             UserName = email,
             Email = email,
-            RegistrationExpiresAtUtc = clock.GetUtcNow().AddDays(settings.Value.LifetimeDays)
+            RegistrationExpiresAtUtc = now.AddDays(settings.Value.LifetimeDays)
         };
 
-        IdentityResult result;
+        // The EF Identity store calls SaveChanges on this same scoped context. Stage the
+        // dependent first so the FK-ordered user and job inserts share its atomic save.
+        var job = StageJob(user, now);
+        IdentityResult? result = null;
         try
         {
             result = await users.CreateAsync(user);
         }
         catch (DbUpdateException exception) when (IsDuplicateAccount(exception))
         {
-            // A rejected insert must not remain queued in this scoped context.
-            context.Entry(user).State = EntityState.Detached;
             return Result.Failure<RegisterUserResponse>(RegistrationErrors.AccountAlreadyExists);
+        }
+        finally
+        {
+            context.Entry(job).State = EntityState.Detached;
+            if (result?.Succeeded != true)
+                context.Entry(user).State = EntityState.Detached;
         }
 
         if (result.Succeeded)
         {
+            ConfirmationEmailScheduler.Record("register", "scheduled");
             return Result.Success(new RegisterUserResponse(user.Id));
         }
 
@@ -48,31 +71,58 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
         if (failure.Error != RegistrationErrors.AccountAlreadyExists)
             return failure;
 
-        // Identity's duplicate checks can leave the stored user tracked in this scope.
         var existing = await users.FindByEmailAsync(email);
-        var now = clock.GetUtcNow();
+        now = clock.GetUtcNow();
         if (existing is null || existing.EmailConfirmed || existing.PasswordHash is not null ||
             existing.RegistrationExpiresAtUtc is null || existing.RegistrationExpiresAtUtc > now)
             return failure;
 
-        cancellationToken.ThrowIfCancellationRequested();
-        IdentityResult? renewed = null;
+        // Identity's optimistic update locks this user before touching its jobs. Resend
+        // follows the same lock order. A failed insert rolls back the stamp and expiry too.
+        await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
+        var committed = false;
+        ConfirmationEmailJob? replacement = null;
         try
         {
             existing.RegistrationExpiresAtUtc = now.AddDays(settings.Value.LifetimeDays);
-            renewed = await users.UpdateSecurityStampAsync(existing);
+            var renewed = await users.UpdateSecurityStampAsync(existing);
+            if (!renewed.Succeeded)
+                return renewed.Errors.ToArray() is [{ Code: "ConcurrencyFailure" }]
+                    ? failure : Result.Failure<RegisterUserResponse>(RegistrationErrors.Failed);
+
+            await context.Set<ConfirmationEmailJob>()
+                .Where(j => j.UserId == existing.Id &&
+                    (j.Status == ConfirmationEmailJobStatus.Pending || j.Status == ConfirmationEmailJobStatus.Processing))
+                .ExecuteUpdateAsync(update => update
+                    .SetProperty(j => j.Status, ConfirmationEmailJobStatus.Cancelled)
+                    .SetProperty(j => j.CompletedAtUtc, now), cancellationToken);
+
+            replacement = StageJob(existing, now);
+            await context.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            committed = true;
+            ConfirmationEmailScheduler.Record("renew", "scheduled");
+            return Result.Success(new RegisterUserResponse(existing.Id));
         }
         finally
         {
-            if (renewed?.Succeeded != true)
+            if (replacement is not null)
+                context.Entry(replacement).State = EntityState.Detached;
+            if (!committed)
                 context.Entry(existing).State = EntityState.Detached;
         }
+    }
 
-        if (renewed.Succeeded)
-            return Result.Success(new RegisterUserResponse(existing.Id));
-
-        return renewed.Errors.ToArray() is [{ Code: "ConcurrencyFailure" }]
-            ? failure : Result.Failure<RegisterUserResponse>(RegistrationErrors.Failed);
+    private ConfirmationEmailJob StageJob(ApplicationUser user, DateTimeOffset now)
+    {
+        var job = new ConfirmationEmailJob
+        {
+            UserId = user.Id,
+            RegistrationExpiresAtUtc = user.RegistrationExpiresAtUtc!.Value,
+            CreatedAtUtc = now
+        };
+        context.Add(job);
+        return job;
     }
 
     private static bool IsDuplicateAccount(DbUpdateException exception)

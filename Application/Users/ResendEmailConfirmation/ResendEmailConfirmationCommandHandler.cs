@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Application.Abstractions.Email;
 using Application.Abstractions.Messaging;
 using Application.Users.RegisterUser;
@@ -7,7 +6,7 @@ using EmailAddressAttribute = System.ComponentModel.DataAnnotations.EmailAddress
 
 namespace Application.Users.ResendEmailConfirmation;
 
-public sealed class ResendEmailConfirmationCommandHandler(IConfirmationEmailDelivery delivery)
+public sealed class ResendEmailConfirmationCommandHandler(IConfirmationEmailScheduler scheduler)
     : ICommandHandler<ResendEmailConfirmationCommand>
 {
     private static readonly EmailAddressAttribute EmailFormat = new();
@@ -32,24 +31,6 @@ public sealed class ResendEmailConfirmationCommandHandler(IConfirmationEmailDeli
             return ValidationResult.WithErrors([RegistrationErrors.InvalidEmail]);
         }
 
-        bool deliveryFailed;
-        try
-        {
-            var result = await delivery.ResendAsync(email, cancellationToken);
-            deliveryFailed = result.IsFailure;
-        }
-        catch (Exception)
-        {
-            // Never expose provider diagnostics or distinguish accounts through delivery errors.
-            deliveryFailed = true;
-        }
-
-        if (deliveryFailed)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            Activity.Current?.SetTag("resend_email_confirmation.delivery_failed", true);
-        }
-
-        return Result.Success();
+        return await scheduler.ScheduleResendAsync(email, cancellationToken);
     }
 }

@@ -64,14 +64,18 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
     }
 
     [Fact]
-    public async Task MediatorRegistration_PersistsAccountRejectsDuplicateAndConfirmsWithDeliveredCode()
+    public async Task MediatorRegistration_PersistsOneJobWithoutSendingAndKeepsActivationUsable()
     {
         var email = $"josé-{Guid.NewGuid():N}@example.test";
         using var scope = fixture.Services.CreateScope();
         var result = await scope.ServiceProvider.GetRequiredService<ISender>()
             .Send(new RegisterUserCommand($" {email} "), TestContext.Current.CancellationToken);
         Assert.True(result.IsSuccess);
-        var message = Assert.Single(GetOutbox(scope).Messages);
+        Assert.Empty(GetSender(scope).Messages);
+        // Exercise activation separately. The registration handler never invokes delivery.
+        var delivery = scope.ServiceProvider.GetRequiredService<IConfirmationEmailDelivery>();
+        await delivery.SendByIdAsync(result.Value.UserId, TestContext.Current.CancellationToken);
+        var message = Assert.Single(GetSender(scope).Messages);
         Assert.Equal(result.Value.UserId, message.UserId);
         Assert.Equal(email, message.Recipient);
 
@@ -88,7 +92,9 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
         var duplicate = await readScope.ServiceProvider.GetRequiredService<ISender>()
             .Send(new RegisterUserCommand(email.ToUpperInvariant()), TestContext.Current.CancellationToken);
         Assert.Equal(RegistrationErrors.AccountAlreadyExists, duplicate.Error);
-        Assert.Empty(GetOutbox(readScope).Messages);
+        Assert.Empty(GetSender(readScope).Messages);
+        var db = readScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        Assert.Equal(1, await PendingJobsAsync(db, saved.Id));
 
         var confirmation = await readScope.ServiceProvider.GetRequiredService<ISender>()
             .Send(new ActivateAccountCommand(message.UserId, message.Code, Password), TestContext.Current.CancellationToken);
@@ -103,31 +109,16 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
         Assert.False(await manager.CheckPasswordAsync(confirmed, Password.Trim()));
         AssertLogsExclude(Password.Trim(), confirmed.PasswordHash!, email, message.Code);
         Assert.True((await manager.DeleteAsync(confirmed)).Succeeded);
+        Assert.Equal(0, await PendingJobsAsync(db, saved.Id));
     }
 
-    [Fact]
-    public async Task FailedDelivery_LeavesRegistrationPersistedAndUnconfirmed()
-    {
-        var email = $"failed-delivery-{Guid.NewGuid():N}@example.test";
-        using var scope = fixture.Services.CreateScope();
-        var outbox = GetOutbox(scope);
-        outbox.OnSend = _ => throw new InvalidOperationException($"private SMTP reply for {email}");
-
-        var result = await scope.ServiceProvider.GetRequiredService<ISender>()
-            .Send(new RegisterUserCommand(email), TestContext.Current.CancellationToken);
-
-        Assert.True(result.IsSuccess);
-        var message = Assert.Single(outbox.Messages);
-        Assert.Equal(result.Value.UserId, message.UserId);
-        using var readScope = fixture.Services.CreateScope();
-        var users = readScope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        var saved = await users.FindByIdAsync(result.Value.UserId.ToString());
-        Assert.NotNull(saved);
-        Assert.Equal(email, saved.Email);
-        Assert.False(saved.EmailConfirmed);
-        AssertLogsExclude(email, message.Code, "private SMTP reply", Password.Trim());
-        Assert.True((await users.DeleteAsync(saved)).Succeeded);
-    }
+    private static Task<int> PendingJobsAsync(ApplicationDbContext db, Guid id) =>
+        db.Database.SqlQuery<int>($"""
+            SELECT count(*)::int AS "Value"
+            FROM "ConfirmationEmailJobs" j JOIN "AspNetUsers" u ON u."Id" = j."UserId"
+            WHERE j."UserId" = {id} AND j."Status" = 0
+              AND j."RegistrationExpiresAtUtc" = u."RegistrationExpiresAtUtc"
+            """).SingleAsync(TestContext.Current.CancellationToken);
 
     [Fact]
     public async Task IdentityValidation_IsReturnedWithoutPersistence()
@@ -141,7 +132,7 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
         Assert.Equal(code, Assert.Single(Assert.IsAssignableFrom<IValidationResult>(result).Errors).Code);
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         Assert.False(await db.Users.AnyAsync(user => user.Email == email, TestContext.Current.CancellationToken));
-        Assert.Empty(GetOutbox(scope).Messages);
+        Assert.Empty(GetSender(scope).Messages);
         AssertLogsExclude(email);
     }
 
@@ -166,7 +157,7 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
 
             if (result.IsFailure)
             {
-                Assert.Empty(GetOutbox(scope).Messages);
+                Assert.Empty(GetSender(scope).Messages);
                 // Clearing the entire tracker would lose this unrelated role.
                 Assert.Empty(context.ChangeTracker.Entries<ApplicationUser>());
                 Assert.Equal(EntityState.Unchanged, context.Entry(role).State);
@@ -178,7 +169,8 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
             }
             else
             {
-                Assert.Equal(result.Value.UserId, Assert.Single(GetOutbox(scope).Messages).UserId);
+                Assert.Empty(GetSender(scope).Messages);
+                Assert.Equal(1, await PendingJobsAsync(context, result.Value.UserId));
             }
 
             context.Roles.Remove(role);
@@ -212,17 +204,26 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
         try
         {
             var first = await sender.Send(command, cancellation);
-            var original = Assert.Single(GetOutbox(scope).Messages);
+            var delivery = scope.ServiceProvider.GetRequiredService<IConfirmationEmailDelivery>();
+            await delivery.SendByIdAsync(first.Value.UserId, cancellation);
+            var original = Assert.Single(GetSender(scope).Messages);
             var id = first.Value.UserId;
             await db.Users.Where(u => u.Id == id).ExecuteUpdateAsync(update =>
                 update.SetProperty(u => u.RegistrationExpiresAtUtc, DateTimeOffset.UtcNow.AddDays(-1)), cancellation);
             db.ChangeTracker.Clear();
-            var delivery = scope.ServiceProvider.GetRequiredService<IConfirmationEmailDelivery>();
-            await delivery.ResendAsync(email, cancellation);
-            Assert.Single(GetOutbox(scope).Messages);
+            var scheduler = scope.ServiceProvider.GetRequiredService<IConfirmationEmailScheduler>();
+            Assert.True((await scheduler.ScheduleResendAsync(email, cancellation)).IsSuccess);
+            Assert.Single(GetSender(scope).Messages);
             var renewed = await sender.Send(command, cancellation);
             Assert.Equal(id, renewed.Value.UserId);
-            var messages = GetOutbox(scope).Messages;
+            Assert.Equal(1, await PendingJobsAsync(db, id));
+            var states = await db.Database.SqlQuery<short>($"""
+                SELECT "Status" AS "Value" FROM "ConfirmationEmailJobs" WHERE "UserId" = {id}
+                """).ToListAsync(cancellation);
+            Assert.Equal(new short[] { 0, 4 }, states.Order());
+            Assert.Single(GetSender(scope).Messages);
+            await delivery.SendByIdAsync(id, cancellation);
+            var messages = GetSender(scope).Messages;
             Assert.Equal(2, messages.Count);
             var stale = await sender.Send(new ActivateAccountCommand(id, original.Code, Password), cancellation);
             Assert.Equal(AccountActivationErrors.InvalidCode, Assert.Single(Assert.IsType<ValidationResult>(stale).Errors));
@@ -240,7 +241,7 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
         }
     }
 
-    private static RecordingEmailSender GetOutbox(IServiceScope scope) =>
+    private static RecordingEmailSender GetSender(IServiceScope scope) =>
         Assert.IsType<RecordingEmailSender>(scope.ServiceProvider.GetRequiredService<IConfirmationEmailSender>());
 
     private void AssertLogsExclude(params string[] sensitiveValues)

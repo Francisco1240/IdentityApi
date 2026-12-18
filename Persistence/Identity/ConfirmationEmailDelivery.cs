@@ -13,22 +13,22 @@ internal sealed class ConfirmationEmailDelivery(
 {
     private static readonly TimeSpan DeliveryTimeout = TimeSpan.FromSeconds(30);
 
-    public Task<Result> SendByIdAsync(Guid userId, CancellationToken cancellationToken) =>
-        DeliverAsync(userId, null, cancellationToken);
-
-    public Task<Result> ResendAsync(string email, CancellationToken cancellationToken) =>
-        DeliverAsync(null, email, cancellationToken);
-
-    private async Task<Result> DeliverAsync(Guid? userId, string? email, CancellationToken cancellationToken)
+    public async Task<Result> SendByIdAsync(Guid userId, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (userId == Guid.Empty)
+            return Result.Success();
+
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(DeliveryTimeout);
 
         Result result;
         try
         {
-            var user = await FindPendingUserAsync(userId, email, budget.Token);
+            var now = clock.GetUtcNow();
+            var user = await users.Users.AsNoTracking().SingleOrDefaultAsync(u =>
+                u.Id == userId && !u.EmailConfirmed && u.PasswordHash == null &&
+                u.RegistrationExpiresAtUtc > now, budget.Token);
             budget.Token.ThrowIfCancellationRequested();
             if (user is null || string.IsNullOrWhiteSpace(user.Email))
             {
@@ -54,29 +54,5 @@ internal sealed class ConfirmationEmailDelivery(
 
         cancellationToken.ThrowIfCancellationRequested();
         return Result.Failure(ConfirmationEmailErrors.DeliveryFailed);
-    }
-
-    private async Task<ApplicationUser?> FindPendingUserAsync(
-        Guid? userId, string? email, CancellationToken cancellationToken)
-    {
-        // Read persisted values even if this scope tracks an edited or stale account.
-        var now = clock.GetUtcNow();
-        var pending = users.Users.AsNoTracking().Where(user => !user.EmailConfirmed &&
-            user.PasswordHash == null && user.RegistrationExpiresAtUtc > now);
-        if (userId is Guid id)
-        {
-            if (id == Guid.Empty)
-                return null;
-
-            return await pending.SingleOrDefaultAsync(user => user.Id == id, cancellationToken);
-        }
-
-        if (string.IsNullOrWhiteSpace(email))
-        {
-            return null;
-        }
-
-        var normalized = users.NormalizeEmail(email);
-        return await pending.SingleOrDefaultAsync(user => user.NormalizedEmail == normalized, cancellationToken);
     }
 }

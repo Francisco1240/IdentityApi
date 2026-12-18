@@ -95,7 +95,7 @@ public sealed class UserRegistrationServiceTests
 
     [Theory]
     [InlineData("23505", "AnotherIndex")]
-    [InlineData("08006", "EmailIndex")]
+    [InlineData("23505", "UX_ConfirmationEmailJobs_ActiveUser")]
     public async Task UnrelatedDatabaseFailures_AreNotReportedAsDuplicates(string state, string constraint)
     {
         var exception = new DbUpdateException("internal", new PostgresException("internal", "ERROR", "ERROR", state, constraintName: constraint));
@@ -104,6 +104,19 @@ public sealed class UserRegistrationServiceTests
         var caught = await Assert.ThrowsAsync<DbUpdateException>(() => scope.ServiceProvider.GetRequiredService<IUserRegistrationService>()
             .RegisterAsync("user@example.test", CancellationToken.None));
         Assert.Same(exception, caught);
+        Assert.Empty(scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().ChangeTracker.Entries());
+    }
+
+    [Fact]
+    public async Task UnavailableStorage_ReturnsSafeFailureAndDetachesBothInserts()
+    {
+        var error = new DbUpdateException("private", new PostgresException("private", "ERROR", "ERROR", "08006"));
+        using var provider = CreateProvider(IdentityResult.Success, error);
+        using var scope = provider.CreateScope();
+        var result = await scope.ServiceProvider.GetRequiredService<IUserRegistrationService>()
+            .RegisterAsync("user@example.test", CancellationToken.None);
+        Assert.Equal(ConfirmationEmailErrors.SchedulingUnavailable, result.Error);
+        Assert.Empty(scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().ChangeTracker.Entries());
     }
 
     [Fact]
@@ -119,6 +132,7 @@ public sealed class UserRegistrationServiceTests
         Assert.Equal("user@example.test", manager.Created.UserName);
         Assert.Null(manager.Created.PasswordHash);
         Assert.True(manager.Created.RegistrationExpiresAtUtc > DateTimeOffset.UtcNow);
+        Assert.True(manager.MatchingJobStaged);
         Assert.Equal(manager.Created.Email, manager.Created.UserName);
         Assert.Equal("UserId", Assert.Single(typeof(RegisterUserResponse).GetProperties()).Name);
     }
@@ -142,11 +156,17 @@ public sealed class UserRegistrationServiceTests
     {
         private readonly ApplicationDbContext _context = provider.GetRequiredService<ApplicationDbContext>();
         public ApplicationUser? Created { get; private set; }
+        public bool MatchingJobStaged { get; private set; }
         public override Task<ApplicationUser?> FindByEmailAsync(string email) => Task.FromResult<ApplicationUser?>(null);
 
         public override Task<IdentityResult> CreateAsync(ApplicationUser user)
         {
             Created = user;
+            var job = Assert.Single(_context.ChangeTracker.Entries(), entry =>
+                entry.Metadata.GetTableName() == "ConfirmationEmailJobs");
+            MatchingJobStaged = job.State == EntityState.Added &&
+                Equals(job.Property("UserId").CurrentValue, user.Id) &&
+                Equals(job.Property("RegistrationExpiresAtUtc").CurrentValue, user.RegistrationExpiresAtUtc);
             if (exception is not null)
             {
                 _context.Users.Add(user);

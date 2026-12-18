@@ -1,3 +1,4 @@
+using Application.Abstractions.Email;
 using Application.Users.ActivateAccount;
 using Application.Users.RegisterUser;
 using Application.Users.ResendEmailConfirmation;
@@ -23,6 +24,7 @@ namespace WebApi.Controllers;
 public sealed class UsersController(ISender sender) : ApiController(sender)
 {
     [HttpPost("register")]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status503ServiceUnavailable, "application/problem+json")]
     [EnableRateLimiting(nameof(UserRequestLimits.Register))]
     [EndpointSummary("Register a user")]
     [EndpointDescription("Valid requests for new and existing accounts return 204. This does not guarantee email delivery.")]
@@ -37,7 +39,7 @@ public sealed class UsersController(ISender sender) : ApiController(sender)
             return NoContent();
         }
 
-        return HandleFailure(result);
+        return SchedulingFailure(result);
     }
 
     [HttpPost("activate")]
@@ -54,9 +56,10 @@ public sealed class UsersController(ISender sender) : ApiController(sender)
     }
 
     [HttpPost("resend-confirmation")]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status503ServiceUnavailable, "application/problem+json")]
     [EnableRateLimiting(nameof(UserRequestLimits.ResendConfirmation))]
     [EndpointSummary("Request another activation email")]
-    [EndpointDescription("A valid email address returns 204 regardless of account status or delivery outcome.")]
+    [EndpointDescription("Returns 204 for scheduled, already pending and ineligible requests. Delivery is asynchronous.")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     public async Task<IActionResult> ResendConfirmation(
         [FromBody] ResendEmailConfirmationRequest request, CancellationToken cancellationToken)
@@ -64,6 +67,12 @@ public sealed class UsersController(ISender sender) : ApiController(sender)
         var command = new ResendEmailConfirmationCommand(request.Email);
         var result = await Sender.Send(command, cancellationToken);
 
-        return result.IsSuccess ? NoContent() : HandleFailure(result);
+        return result.IsSuccess ? NoContent() : SchedulingFailure(result);
     }
+
+    private IActionResult SchedulingFailure(Domain.Shared.Result result) =>
+        result.Error == ConfirmationEmailErrors.SchedulingUnavailable
+            ? Problem(statusCode: StatusCodes.Status503ServiceUnavailable, title: "Service Unavailable",
+                type: result.Error.Code, detail: result.Error.Message)
+            : HandleFailure(result);
 }

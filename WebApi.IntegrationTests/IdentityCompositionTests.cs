@@ -66,6 +66,23 @@ public sealed class IdentityCompositionTests
         Assert.True(emailIndex.IsUnique);
     }
 
+    [Fact]
+    public void ActivationJobs_OnlyPersistSchedulingMetadataAndEnforceOneActiveJob()
+    {
+        using var provider = CreateProvider();
+        using var scope = provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var job = db.Model.GetEntityTypes().Single(e => e.GetTableName() == "ConfirmationEmailJobs");
+        Assert.Equal(new[] { "CompletedAtUtc", "CreatedAtUtc", "Id", "RegistrationExpiresAtUtc", "Status", "UserId" },
+            job.GetProperties().Select(p => p.Name).Order(StringComparer.Ordinal));
+        var fk = Assert.Single(job.GetForeignKeys());
+        Assert.Equal(typeof(ApplicationUser), fk.PrincipalEntityType.ClrType);
+        Assert.Equal(DeleteBehavior.Cascade, fk.DeleteBehavior);
+        var index = Assert.Single(job.GetIndexes(), i => i.IsUnique);
+        Assert.Equal("UserId", Assert.Single(index.Properties).Name);
+        Assert.Equal("\"Status\" IN (0, 1)", index.GetFilter());
+    }
+
     [Theory]
     [InlineData(14, false, "PasswordTooShort")]
     [InlineData(15, true, null)]

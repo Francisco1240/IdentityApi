@@ -19,7 +19,6 @@ public sealed class ConfirmationEmailDeliveryTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             delivery.SendByIdAsync(Guid.NewGuid(), new CancellationToken(true)));
         Assert.True((await delivery.SendByIdAsync(Guid.Empty, TestContext.Current.CancellationToken)).IsSuccess);
-        Assert.True((await delivery.ResendAsync(" ", TestContext.Current.CancellationToken)).IsSuccess);
     }
 
     [Fact]
@@ -31,7 +30,7 @@ public sealed class ConfirmationEmailDeliveryTests
         // Fail the lookup locally without opening a database connection.
         await scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().DisposeAsync();
 
-        var result = await delivery.ResendAsync("private@example.test", TestContext.Current.CancellationToken);
+        var result = await delivery.SendByIdAsync(Guid.NewGuid(), TestContext.Current.CancellationToken);
 
         Assert.Same(ConfirmationEmailErrors.DeliveryFailed, result.Error);
     }

@@ -4,6 +4,8 @@
 
 IdentityApi derives from ApiBase v1.4.0. The Country/Person sample domain and its HTTP endpoints have been removed. ASP.NET Core Identity now provides the user/role persistence foundation; authentication endpoints and OpenIddict are not implemented. This is a development baseline, not a production deployment configuration.
 
+**Deployment gate for Phase 4.5.3.** Ship this producer together with the Phase 4.5.4 consumer. This version persists activation requests but does not send email from HTTP or run an email worker. Running it alone leaves jobs pending until a compatible consumer starts or the registrations expire.
+
 ## Architecture
 
 The solution is `IdentityApi.sln`. All seven projects are retained; Persistence now references Application to implement its registration contract:
@@ -36,9 +38,9 @@ RequireUniqueEmail is enabled. Identity validates Email and checks its normalize
 
 Registration does not modify active accounts or extend live registrations. An expired, managed, passwordless registration can be renewed by registering again. Renewal rotates the security stamp and updates the expiry in one optimistic write. After cleanup a fresh registration gets a new ID. Resend never renews an account.
 
-The adapter maps recognized Identity error codes to fixed Application-owned messages, deduplicates equivalent validation errors, and returns Conflict for existing accounts. Precedence is unknown failure, validation errors, then conflict; ValidationResult never mixes conflict and validation types. An empty or unrecognized failed IdentityResult becomes Registration.Failed (Failure). PostgreSQL unique violations are translated only for EmailIndex and UserNameIndex, and the rejected entity is detached so a later save cannot retry it. Other infrastructure exceptions propagate to the existing global error handler. No generic repository, unit of work, separate mapper interface or additional package is introduced.
+The adapter maps recognized Identity error codes to fixed Application-owned messages, deduplicates equivalent validation errors, and returns Conflict for existing accounts. Precedence is unknown failure, validation errors, then conflict; ValidationResult never mixes conflict and validation types. An empty or unrecognized failed IdentityResult becomes Registration.Failed (Failure). PostgreSQL unique violations are translated only for EmailIndex and UserNameIndex, and the rejected entity is detached so a later save cannot retry it. Unexpected infrastructure exceptions propagate to the existing global error handler. No generic repository, unit of work, separate mapper interface or additional package is introduced.
 
-Cancellation is checked before registration starts. UserManager.CreateAsync has no cancellation-token overload. Only after successful persistence does the handler await one delivery attempt by user ID. A caller disconnect cannot cancel that attempt. The delivery service enforces its existing 30-second budget. A delivery failure leaves the account in place and preserves the successful registration result. The handler records only a boolean failure flag on the current trace when available.
+Cancellation is checked before registration starts. Identity has no cancellation-token overload for CreateAsync. A disconnect after a successful save does not undo the registration or the scheduled job. Neither handler calls SMTP.
 
 ### POST /api/users/register
 
@@ -46,10 +48,11 @@ Send only `{"email":"person@example.test"}` as JSON over HTTPS. Unknown members,
 
 | HTTP | Meaning |
 | --- | --- |
-| 204 | Valid registration or duplicate account. The response has no body, user ID or Location header. A delivery failure after persistence also returns 204. |
+| 204 | A new or renewed registration has a durable activation job. Existing accounts receive the same empty response without a new job, user ID or Location header. |
 | 400 | Invalid JSON or input. Application validation preserves the ordered error list. |
 | 415 | Unsupported content type. |
 | 500 | Unexpected failure or `Registration.Failed`. The client receives generic ProblemDetails. |
+| 503 | Temporary storage failure during scheduling. The response contains only sanitized ProblemDetails. |
 
 Responses use `Cache-Control: no-store`. The controller maps `Registration.AccountAlreadyExists` to the same 204 as success. Keep access restricted while timing and delivery protections are pending.
 
@@ -76,7 +79,7 @@ Limits are local to each process and reset on restart. IPv4-mapped IPv6 peers sh
 
 1. **4.5.1 — HTTP protection** (implemented). Bound public requests independently of account state.
 2. **4.5.2 — Secure activation** (implemented). Verify mailbox ownership before establishing the effective password. Prevent credential replacement through link reuse and define pending-account expiry before enabling sign-in.
-3. **4.5.3 — Transactional email scheduling.** Persist the finalized registration flow and its confirmation job atomically in PostgreSQL using a specialized outbox.
+3. **4.5.3 — Transactional email scheduling** (producer implemented). Persist the registration and its activation job atomically. Deploy jointly with 4.5.4.
 4. **4.5.4 — Background delivery.** Process jobs through a scoped consumer hosted by a BackgroundService, with recoverable reservations.
 5. **4.5.5 — Delivery safeguards.** Add recipient cooldowns, quotas, bounded retries and cleanup.
 6. **4.5.6 — Deployment checks.** Verify trusted proxies, telemetry, load and residual timing differences.
@@ -102,19 +105,36 @@ WebApi sets the Data Protection application name to `IdentityApi`. Outside Compo
 
 **Pending before production — Data Protection keys.** The development volume provides persistence and filesystem permissions. Configure explicit encryption at rest and protected backups before deployment. Replicas in the same environment must share a key ring. Isolate key storage across environments and from ApiBase. Never commit keys or log token values.
 
+## Activation outbox (Phase 4.5.3)
+
+The scoped EF Identity store and UserRegistrationService share one ApplicationDbContext. On creation, the adapter stages a job with the new user ID before calling `UserManager.CreateAsync`. The store's single transactional SaveChanges inserts the user and dependent job in foreign-key order. Keep the store's automatic save and EF transaction behavior enabled. Rejecting the user detaches the staged job. Renewal uses an explicit transaction for the optimistic stamp/expiry update, cancellation of previous active jobs and insertion of the replacement. Rollback leaves the previous generation intact.
+
+`ConfirmationEmailJobs` contains only UUIDs (Id, UserId), RegistrationExpiresAtUtc, CreatedAtUtc, Status and optional CompletedAtUtc. It stores no email, credentials, stamps, tokens, links or message bodies. Status values are Pending (0), Processing (1), Sent (2), Failed (3) and Cancelled (4). Only terminal rows have a completion time. The partial unique index permits one active row (0 or 1) per user. Other indexes order pending work and user history. User deletion cascades to its jobs.
+
+The expiry snapshot identifies the registration generation at PostgreSQL timestamp precision. Activation clears the user's expiry and invalidates outstanding work without a second activation write. The future consumer must reload the persisted user, reject missing, confirmed, password-bearing, expired or mismatched generations, then generate the token immediately before sending. Durable scheduling does not guarantee inbox delivery or exactly-once SMTP acceptance.
+
+### Coordinated cutover
+
+1. Pause registration and resend traffic. Drain existing HTTP/SMTP operations and stop all direct-send instances.
+2. Apply the reviewed `AddConfirmationEmailJobs` migration once. It creates an empty table without backfilling prior accounts or replaying previously accepted SMTP operations.
+3. Deploy the producer and the 4.5.4 consumer together. Verify one controlled request through delivery before reopening public traffic. Existing links remain valid and eligible historical accounts can request a resend.
+4. Never run both delivery paths concurrently. If rollback is needed, pause intake, preserve the table and reconcile outstanding jobs and uncertain SMTP outcomes before re-enabling direct delivery. The Down migration drops the queue.
+
+The `IdentityApi.Activation` meter reports `identity.activation.scheduling` with bounded operation and outcome labels only. An unchanged resend covers both ineligible accounts and requests already represented by a job. Scheduling failures remain distinct from transport failures.
+
 ## Confirmation email delivery
 
-Application defines `IConfirmationEmailDelivery`. Its scoped implementation in Persistence looks up an unconfirmed, passwordless account with a future registration expiry by ID or normalized email through `UserManager.Users`. The read ignores tracked changes and uses only the stored address. Missing, expired, unmanaged or already confirmed accounts return success without sending. For a pending account, Identity generates a native token. The service encodes it as Base64Url and calls `IConfirmationEmailSender`. Repeating delivery leaves the security stamp unchanged, so earlier valid links remain usable until expiration or invalidation.
+The standalone delivery adapter remains available for transport tests and later worker integration. Application defines `IConfirmationEmailDelivery`. Its scoped implementation in Persistence looks up an unconfirmed, passwordless account with a future registration expiry by ID through `UserManager.Users`. The read ignores tracked changes and uses only the stored address. Missing, expired, unmanaged or already confirmed accounts return success without sending. For a pending account, Identity generates a native token. The service encodes it as Base64Url and calls `IConfirmationEmailSender`. Repeating delivery leaves the security stamp unchanged, so earlier valid links remain usable until expiration or invalidation.
 
 A 30-second cancellation budget covers lookup, token generation and SMTP. The SMTP timeout runs within the remaining budget. The service checks cancellation before and after native token generation, which has no cancellation parameter. Cancellation supplied directly to the delivery service propagates before acceptance. Other failures return `ConfirmationEmail.DeliveryFailed` without exposing the address, token or internal diagnostics.
 
 ### POST /api/users/resend-confirmation
 
-Send the required `email` field in a JSON body over HTTPS. OpenAPI marks the address as write-only. Valid input returns an empty 204 regardless of account state or delivery outcome. Invalid input returns 400 ProblemDetails, unsupported media types return 415 and unexpected server errors return a generic 500. Responses use `Cache-Control: no-store`. Timing differences and abuse controls remain production concerns.
+Send the required `email` field in a JSON body over HTTPS. OpenAPI marks the address as write-only. Successful admission returns an empty 204 regardless of account state. Transient scheduling unavailability returns 503. Invalid input returns 400 ProblemDetails, unsupported media types return 415 and unexpected server errors return a generic 500. Responses use `Cache-Control: no-store`. Timing differences and abuse controls remain production concerns.
 
 Mediator dispatches the internal `ResendEmailConfirmationCommand`. The handler trims the email, checks the 256 UTF-16 unit limit and uses the framework's `EmailAddressAttribute` for basic syntax validation. Invalid input returns the existing required, length or format validation error before any account lookup. The command hides the address from public properties, JSON and string formatting. Keep the command payload and recipient out of logs, traces and metric labels.
 
-For valid input, the handler calls `IConfirmationEmailDelivery.ResendAsync` with the caller's cancellation token. Missing, confirmed and pending accounts all return the same empty success result, as do operational failures and internal timeouts. Success does not guarantee delivery. Only a pending account with a stored address triggers an email. Caller cancellation propagates. A delivery failure sets only `resend_email_confirmation.delivery_failed=true` on the active trace.
+The handler passes the trimmed address to `IConfirmationEmailScheduler`. Identity normalization and a parameterized PostgreSQL statement select and lock the eligible user before inserting a pending job. A conflict on the active-job index is a successful no-op. Missing, expired, unmanaged and confirmed accounts do not enqueue work. No request extends registration lifetime. Unexpected failures are surfaced via the sanitized error handler.
 
 ## Confirmation email transport
 
@@ -209,7 +229,7 @@ Before an authorized future application:
 3. Validate a fresh database and upgrades from InitialCreate and RemoveSampleDomain using the isolated PostgreSQL suite.
 4. Apply the reviewed migration only to IdentityApi in a separately authorized operation.
 
-The existing `identityapi_postgres_data` volume remains intact. Do not delete it, rewrite migration history, manually clear `__EFMigrationsHistory`, or use EnsureCreated. A fresh database applies InitialCreate, RemoveSampleDomain, AddAspNetCoreIdentity RequireUniqueEmail and PendingRegistrationExpiry in order; an existing database advances from its recorded migration.
+The existing `identityapi_postgres_data` volume remains intact. Do not delete it, rewrite migration history, manually clear `__EFMigrationsHistory`, or use EnsureCreated. A fresh database applies InitialCreate, RemoveSampleDomain, AddAspNetCoreIdentity, RequireUniqueEmail, PendingRegistrationExpiry and AddConfirmationEmailJobs in order; an existing database advances from its recorded migration.
 
 **Development startup automatically invokes Database.Migrate(). Starting the API in Development can apply every pending migration, including RequireUniqueEmail and AddAspNetCoreIdentity (and the destructive RemoveSampleDomain on older databases).** Production does not apply migrations automatically. Schema deployment must be explicit there. Readiness checks connectivity, not migration compatibility.
 
@@ -218,7 +238,7 @@ The local EF tool is pinned in `.config/dotnet-tools.json`. To scaffold or scrip
 SQL review command (after building, with the temporary Production environment and dummy connection configured):
 
 ```sh
-dotnet ef migrations script RequireUniqueEmail PendingRegistrationExpiry --project Persistence --startup-project WebApi --configuration Release --no-build
+dotnet ef migrations script PendingRegistrationExpiry AddConfirmationEmailJobs --project Persistence --startup-project WebApi --configuration Release --no-build
 ```
 
 ## Running Compose after migration approval
@@ -262,22 +282,22 @@ The Docker-free suite has 140 cases:
 | --- | --- | --- |
 | Domain.UnitTests | 3 | Result contracts, defensive validation copies, Error equality |
 | User request limits | 13 | IP and endpoint isolation, concurrency, health independence, body limits, startup validation and rejection privacy |
-| Application.UnitTests | 9 | Scoped ISender dispatch, input validation, delivery only after success, result preservation despite cancellation or delivery failure, and safe command formatting/serialization |
-| ResendEmailConfirmation handler | 7 | Validation before lookup, trimmed Unicode email, uniform results, failure tracing, caller cancellation and command privacy |
+| Application.UnitTests | 8 | Scoped dispatch, validation, registration result preservation after commit and command privacy |
+| ResendEmailConfirmation handler | 6 | Validation, normalization of surrounding whitespace, scheduling errors, cancellation and command privacy |
 | HTTP logging | 12 | Safe route templates, sanitized binding errors, payload/query exclusion, generic errors and fallback, correlation, host isolation, levels, properties and scopes |
 | HTTP registration | 4 | Uniform 204, validation order, sanitized failures, cache policy, credential privacy and OpenAPI |
 | HTTP activation | 3 | Single-use 204, uniform invalid-link errors, cache policy, credential privacy and OpenAPI |
-| HTTP confirmation email resend | 4 | Uniform 204, validation errors, request cancellation, cache policy, address privacy and OpenAPI |
+| HTTP confirmation email resend | 4 | 204 and 503, validation errors, request cancellation, cache policy, address privacy and OpenAPI |
 | HTTP error mapping | 9 | Five client error mappings, multiple validation errors, sanitized server failures, trace correlation and log checks |
 | Health checks | 7 | Liveness independence, readiness and native 503 responses, logging levels and correlation |
 | HTTP and database telemetry | 4 | Incoming context propagation, Serilog correlation, HTTP and Npgsql error privacy, native HTTP/runtime metrics |
-| Identity composition/model | 2 | Scoped managers/stores/context, Guid keys, unique email index and snapshot consistency without a database connection |
+| Identity composition/model | 3 | Scoped managers/stores/context, Guid keys, unique email index, job schema and uniqueness and snapshot consistency without a database connection |
 | Identity policies | 8 | ASCII/Unicode length boundaries, spaces, native hashing, unique-email option and unrestricted username character set |
 | Email confirmation tokens | 5 | Native provider and lifetime, tampering, user/purpose/stamp binding, expiration and key persistence across isolated hosts |
 | ActivateAccount command and service | 22 | Input validation, safe serialization, Mediator dispatch, expiry, password retry, replay prevention, conflicts and failed write cleanup |
 | Confirmation email transport | 13 | Startup validation, loopback SMTP, MIME links, SMTPUTF8, TLS enforcement, rejection privacy, timeout, cancellation and input safety |
 | Confirmation email delivery | 2 | Scoped registration, empty identifiers, cancellation before lookup and sanitized store failure |
-| Registration adapter | 13 | Safe error translation, multiple errors and precedence, duplicate insert cleanup, unrelated exception propagation, response shape and cancellation |
+| Registration adapter | 14 | Safe error translation, multiple errors and precedence, joint job staging, failed insert cleanup, unrelated exception propagation, response shape and cancellation |
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
@@ -305,9 +325,9 @@ Separate Compose validation confirmed that the API ran as UID 1654 with mode `07
 
 ### Current PostgreSQL test coverage
 
-The isolated PostgreSQL tests cover migrations, cleanup, readiness, telemetry, Identity and uniqueness. Registration and activation cases check rejection of the old payload, passwordless creation, duplicate handling, expiry and renewal, password validation, single-use links and concurrent activations with different passwords. Run them against disposable databases before deployment.
+The isolated PostgreSQL tests cover migrations, cleanup, readiness, telemetry, Identity and uniqueness. Registration and activation cases check rejection of the old payload, passwordless creation, duplicate handling, expiry and renewal, password validation, single-use links and concurrent activations with different passwords. Run them against disposable databases before deployment. Outbox tests inject job insert failures on creation and renewal, check rollback and sanitized logs, race concurrent resends, retain terminal history and verify deletion by cascade.
 
-Three PostgreSQL delivery tests use a recording sender to verify the stored recipient, repeated token validity without writes, skipped deliveries, sanitized sender failures and cancellation. They dispatch resend through Mediator for pending, confirmed and missing accounts and simulate sender failure. A separate local check with a stalled SMTP server verified that the 30-second delivery budget included time spent waiting for PostgreSQL.
+PostgreSQL transport tests invoke delivery explicitly with a recording sender. They verify stored recipients, token validity, skipped deliveries, safe sender failures and cancellation independently of scheduling.
 
 The concurrency test verifies that exactly one account persists and the other command returns a conflict. The losing context detaches the rejected user, keeps an unrelated role tracked and successfully saves a change to that role. The registration tests also check captured Serilog events for the supplied passwords and stored password hashes.
 
@@ -361,9 +381,9 @@ The PostgreSQL regression test forces an activation write to fail and checks rol
 
 **Email delivery.** Mailpit is for development only. Before deployment, verify the sending domain and test the chosen provider's TLS certificate chain, SMTPUTF8 support, delivery and bounce handling. SMTP acceptance alone cannot guarantee inbox delivery. A timeout after submitting a message can leave delivery uncertain. Retrying blindly can send duplicates.
 
-Registration waits for one delivery attempt, so SMTP latency affects response time. A process shutdown after the database commit can interrupt delivery. There is no durable retry. Duplicate registration returns an internal conflict, produces HTTP 204 and sends no email. Unconfirmed users can request another message through `POST /api/users/resend-confirmation`.
+Registration and resend persist work without waiting for SMTP. Worker reservations, bounded retries and quotas remain pending. Do not deploy this producer alone.
 
-**Account enumeration and abuse.** IP and concurrency limits reduce request volume. New registrations still wait for SMTP while duplicates skip delivery. Resend requests for pending accounts can wait up to the 30-second delivery budget. Missing and confirmed accounts skip SMTP. Before public exposure, mitigate and measure timing differences, protect normalized recipients regardless of account state and enforce cooldowns and delivery quotas without logging addresses.
+**Account enumeration and abuse.** IP and concurrency limits reduce request volume. Database lookups and writes can still produce timing differences. Measure those differences before exposure and enforce recipient cooldowns and delivery quotas without logging addresses.
 
 **Activation links.** The frontend is still pending. Use HTTPS and keep fragments and request bodies out of analytics, proxy logs and traces. Measure timing differences between invalid links and missing accounts before public exposure.
 

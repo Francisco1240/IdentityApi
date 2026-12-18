@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using Application.Abstractions.Email;
 using Application.Abstractions.Identity;
 using Application.Users.RegisterUser;
 using Domain.Shared;
@@ -13,24 +11,20 @@ public sealed class RegisterUserTests
     public async Task MissingEmail_ReturnsErrorWithoutCallingService()
     {
         var service = new RegistrationStub();
-        var delivery = new DeliveryStub();
-        var result = await new RegisterUserCommandHandler(service, delivery).Handle(new("  "), CancellationToken.None);
+        var result = await new RegisterUserCommandHandler(service).Handle(new("  "), CancellationToken.None);
         var validation = Assert.IsType<ValidationResult<RegisterUserResponse>>(result);
         Assert.Equal(new[] { RegistrationErrors.EmailRequired }, validation.Errors);
         Assert.Equal(0, service.Calls);
-        Assert.Empty(delivery.Requests);
     }
 
     [Fact]
     public async Task LongEmail_IsRejectedBeforeService()
     {
         var service = new RegistrationStub();
-        var delivery = new DeliveryStub();
-        var result = await new RegisterUserCommandHandler(service, delivery)
+        var result = await new RegisterUserCommandHandler(service)
             .Handle(new(new string('a', 257)), CancellationToken.None);
         Assert.Equal(RegistrationErrors.EmailTooLong, Assert.Single(Assert.IsAssignableFrom<IValidationResult>(result).Errors));
         Assert.Equal(0, service.Calls);
-        Assert.Empty(delivery.Requests);
     }
 
     [Fact]
@@ -38,14 +32,12 @@ public sealed class RegisterUserTests
     {
         var service = new RegistrationStub();
         using var cancellation = new CancellationTokenSource();
-        var delivery = new DeliveryStub();
-        var result = await new RegisterUserCommandHandler(service, delivery)
+        var result = await new RegisterUserCommandHandler(service)
             .Handle(new(" user@example.test "), cancellation.Token);
         Assert.Same(service.Result, result);
         Assert.Equal("user@example.test", service.Email);
         Assert.Equal(cancellation.Token, service.Token);
         Assert.Equal(1, service.Calls);
-        Assert.Equal(result.Value.UserId, Assert.Single(delivery.Requests));
     }
 
     [Fact]
@@ -59,11 +51,9 @@ public sealed class RegisterUserTests
         })
         {
             var service = new RegistrationStub { Result = expected };
-            var delivery = new DeliveryStub();
-            var result = await new RegisterUserCommandHandler(service, delivery)
+            var result = await new RegisterUserCommandHandler(service)
                 .Handle(new("user@example.test"), CancellationToken.None);
             Assert.Same(expected, result);
-            Assert.Empty(delivery.Requests);
         }
     }
 
@@ -71,38 +61,20 @@ public sealed class RegisterUserTests
     public async Task Cancellation_PreventsRegistration()
     {
         var service = new RegistrationStub();
-        var delivery = new DeliveryStub();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
-            await new RegisterUserCommandHandler(service, delivery)
+            await new RegisterUserCommandHandler(service)
                 .Handle(new("user@example.test"), new CancellationToken(true)));
         Assert.Equal(0, service.Calls);
-        Assert.Empty(delivery.Requests);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AfterPersistence_CallerCancellationAndDeliveryFailurePreserveSuccess(bool throws)
+    [Fact]
+    public async Task CancellationAfterCommit_PreservesSuccess()
     {
         using var caller = new CancellationTokenSource();
         var service = new RegistrationStub { OnRegistered = caller.Cancel };
-        var delivery = new DeliveryStub
-        {
-            Response = throws
-                ? Task.FromException<Result>(new InvalidOperationException("private delivery details"))
-                : Task.FromResult(Result.Failure(ConfirmationEmailErrors.DeliveryFailed))
-        };
-        using var activity = new Activity("registration").Start();
-
-        var result = await new RegisterUserCommandHandler(service, delivery)
-            .Handle(new("user@example.test"), caller.Token);
-
+        var result = await new RegisterUserCommandHandler(service).Handle(new("user@example.test"), caller.Token);
         Assert.True(caller.IsCancellationRequested);
         Assert.Same(service.Result, result);
-        Assert.Equal(result.Value.UserId, Assert.Single(delivery.Requests));
-        Assert.False(delivery.Token.IsCancellationRequested);
-        Assert.Equal(true, activity.GetTagItem("registration.confirmation_delivery_failed"));
-        Assert.DoesNotContain(activity.TagObjects, tag => tag.Value?.ToString()?.Contains("private delivery details") == true);
     }
 
     [Fact]
@@ -129,24 +101,4 @@ internal sealed class RegistrationStub : IUserRegistrationService
         OnRegistered?.Invoke();
         return Task.FromResult(Result);
     }
-}
-
-internal sealed class DeliveryStub : IConfirmationEmailDelivery
-{
-    public List<Guid> Requests { get; } = [];
-    public CancellationToken Token { get; private set; }
-    public Task<Result> Response { get; init; } = Task.FromResult(Result.Success());
-
-    public Task<Result> SendByIdAsync(Guid userId, CancellationToken cancellationToken)
-    {
-        Requests.Add(userId);
-        Token = cancellationToken;
-        return Response;
-    }
-
-    public Func<string, CancellationToken, Task<Result>> OnResend { get; init; } =
-        (_, _) => throw new NotSupportedException();
-
-    public Task<Result> ResendAsync(string email, CancellationToken cancellationToken) =>
-        OnResend(email, cancellationToken);
 }

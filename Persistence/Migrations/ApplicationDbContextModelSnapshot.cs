@@ -125,6 +125,48 @@ namespace Persistence.Migrations
                     b.ToTable("AspNetUserTokens", (string)null);
                 });
 
+            modelBuilder.Entity("Persistence.Email.ConfirmationEmailJob", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("CompletedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("RegistrationExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<short>("Status")
+                        .HasColumnType("smallint");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_ConfirmationEmailJobs_ActiveUser")
+                        .HasFilter("\"Status\" IN (0, 1)");
+
+                    b.HasIndex("CreatedAtUtc", "Id")
+                        .HasFilter("\"Status\" = 0");
+
+                    b.HasIndex("UserId", "CreatedAtUtc");
+
+                    b.ToTable("ConfirmationEmailJobs", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_ConfirmationEmailJobs_Completion", "(\"Status\" IN (0, 1)) = (\"CompletedAtUtc\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_ConfirmationEmailJobs_Expiry", "\"RegistrationExpiresAtUtc\" > \"CreatedAtUtc\"");
+
+                            t.HasCheckConstraint("CK_ConfirmationEmailJobs_Status", "\"Status\" IN (0, 1, 2, 3, 4)");
+                        });
+                });
+
             modelBuilder.Entity("Persistence.Identity.ApplicationRole", b =>
                 {
                     b.Property<Guid>("Id")
@@ -267,6 +309,15 @@ namespace Persistence.Migrations
                 });
 
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityUserToken<System.Guid>", b =>
+                {
+                    b.HasOne("Persistence.Identity.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Persistence.Email.ConfirmationEmailJob", b =>
                 {
                     b.HasOne("Persistence.Identity.ApplicationUser", null)
                         .WithMany()

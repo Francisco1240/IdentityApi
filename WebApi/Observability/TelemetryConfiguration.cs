@@ -44,7 +44,7 @@ public static class TelemetryConfiguration
             .WithMetrics(metrics =>
             {
                 metrics.AddMeter("Microsoft.AspNetCore.Hosting", "Microsoft.AspNetCore.Server.Kestrel",
-                    "Microsoft.AspNetCore.RateLimiting", "System.Runtime");
+                    "Microsoft.AspNetCore.RateLimiting", "System.Runtime", "IdentityApi.Activation");
                 if (exportEnabled)
                     metrics.AddOtlpExporter();
             });
