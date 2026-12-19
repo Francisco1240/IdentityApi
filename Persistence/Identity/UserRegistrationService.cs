@@ -121,7 +121,8 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
         {
             UserId = user.Id,
             RegistrationExpiresAtUtc = user.RegistrationExpiresAtUtc!.Value,
-            CreatedAtUtc = now
+            CreatedAtUtc = now,
+            NextAttemptAtUtc = now
         };
         context.Add(job);
         return job;

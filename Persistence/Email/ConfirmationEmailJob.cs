@@ -15,6 +15,8 @@ internal sealed class ConfirmationEmailJob
     public required Guid UserId { get; init; }
     public required DateTimeOffset RegistrationExpiresAtUtc { get; init; }
     public required DateTimeOffset CreatedAtUtc { get; init; }
+    public short AttemptCount { get; set; }
+    public required DateTimeOffset NextAttemptAtUtc { get; set; }
     public ConfirmationEmailJobStatus Status { get; set; }
     public DateTimeOffset? CompletedAtUtc { get; set; }
     public Guid? LockId { get; set; }

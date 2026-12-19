@@ -37,6 +37,7 @@ services:
       ASPNETCORE_ENVIRONMENT: "Development"
       Development__DisableHttpsRedirection: "true"
       DataProtection__KeysPath: "/var/identityapi/keys/ring"
+      ConfirmationEmailPolicy__RecipientHashKey: "${ConfirmationEmailPolicy__RecipientHashKey:?Set a persistent recipient HMAC key}"
       Smtp__Host: "mailpit"
       Smtp__Port: "1025"
       Smtp__Security: "None"

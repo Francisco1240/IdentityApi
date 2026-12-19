@@ -73,7 +73,8 @@ public sealed class IdentityCompositionTests
         using var scope = provider.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var job = db.Model.GetEntityTypes().Single(e => e.GetTableName() == "ConfirmationEmailJobs");
-        Assert.Equal(new[] { "CompletedAtUtc", "CreatedAtUtc", "FailureCode", "Id", "LockId", "LockedUntilUtc", "RegistrationExpiresAtUtc", "Status", "UserId" },
+        Assert.Equal(new[] { "AttemptCount", "CompletedAtUtc", "CreatedAtUtc", "FailureCode", "Id", "LockId",
+                "LockedUntilUtc", "NextAttemptAtUtc", "RegistrationExpiresAtUtc", "Status", "UserId" },
             job.GetProperties().Select(p => p.Name).Order(StringComparer.Ordinal));
         var fk = Assert.Single(job.GetForeignKeys());
         Assert.Equal(typeof(ApplicationUser), fk.PrincipalEntityType.ClrType);
@@ -81,6 +82,20 @@ public sealed class IdentityCompositionTests
         var index = Assert.Single(job.GetIndexes(), i => i.IsUnique);
         Assert.Equal("UserId", Assert.Single(index.Properties).Name);
         Assert.Equal("\"Status\" IN (0, 1)", index.GetFilter());
+    }
+
+    [Fact]
+    public void AttemptHistory_IsIndependentAndIndexedByRecipientTimeAndJob()
+    {
+        using var provider = CreateProvider();
+        using var scope = provider.CreateScope();
+        var model = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Model;
+        var attempts = model.GetEntityTypes().Single(e => e.GetTableName() == "ConfirmationEmailAttempts");
+        Assert.Empty(attempts.GetForeignKeys());
+        Assert.Equal(new[] { "CompletedAtUtc", "Id", "JobId", "Outcome", "RecipientKey", "StartedAtUtc" },
+            attempts.GetProperties().Select(p => p.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(new[] { "JobId,StartedAtUtc", "RecipientKey,StartedAtUtc", "StartedAtUtc" },
+            attempts.GetIndexes().Select(i => string.Join(",", i.Properties.Select(p => p.Name))).Order(StringComparer.Ordinal));
     }
 
     [Theory]

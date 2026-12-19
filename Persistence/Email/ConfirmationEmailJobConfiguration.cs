@@ -11,6 +11,8 @@ internal sealed class ConfirmationEmailJobConfiguration : IEntityTypeConfigurati
         builder.ToTable("ConfirmationEmailJobs", table =>
         {
             table.HasCheckConstraint("CK_ConfirmationEmailJobs_Status", "\"Status\" IN (0, 1, 2, 3, 4)");
+            table.HasCheckConstraint("CK_ConfirmationEmailJobs_AttemptCount", "\"AttemptCount\" >= 0");
+            table.HasCheckConstraint("CK_ConfirmationEmailJobs_NextAttempt", "\"NextAttemptAtUtc\" >= \"CreatedAtUtc\"");
             table.HasCheckConstraint("CK_ConfirmationEmailJobs_Expiry",
                 "\"RegistrationExpiresAtUtc\" > \"CreatedAtUtc\"");
             table.HasCheckConstraint("CK_ConfirmationEmailJobs_Completion",
@@ -25,6 +27,7 @@ internal sealed class ConfirmationEmailJobConfiguration : IEntityTypeConfigurati
                 """);
         });
         builder.Property(job => job.FailureCode).HasMaxLength(32);
+        builder.Property(job => job.AttemptCount).HasDefaultValue((short)0);
         builder.HasIndex(job => new { job.LockedUntilUtc, job.Id }).HasFilter("\"Status\" = 1");
         builder.HasKey(job => job.Id);
         builder.Property(job => job.Id).ValueGeneratedNever();
@@ -35,6 +38,8 @@ internal sealed class ConfirmationEmailJobConfiguration : IEntityTypeConfigurati
             .HasDatabaseName("UX_ConfirmationEmailJobs_ActiveUser")
             .HasFilter("\"Status\" IN (0, 1)");
         builder.HasIndex(job => new { job.UserId, job.CreatedAtUtc });
-        builder.HasIndex(job => new { job.CreatedAtUtc, job.Id }).HasFilter("\"Status\" = 0");
+        builder.HasIndex(job => new { job.NextAttemptAtUtc, job.CreatedAtUtc, job.Id })
+            .HasDatabaseName("IX_ConfirmationEmailJobs_Pending").HasFilter("\"Status\" = 0");
+        builder.HasIndex(job => job.CompletedAtUtc).HasFilter("\"CompletedAtUtc\" IS NOT NULL");
     }
 }

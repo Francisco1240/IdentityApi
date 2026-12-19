@@ -1,0 +1,93 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Application.Abstractions.Email;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
+using Persistence;
+using Persistence.Email;
+
+namespace WebApi.IntegrationTests;
+
+public sealed class ConfirmationEmailPolicyTests
+{
+    private static IHost BuildHost(string? key, string? setting = null, string? value = null)
+    {
+        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
+        var config = builder.Configuration;
+        config["DbProvider"] = "postgresql";
+        config["ConnectionStrings:Database"] = "Host=127.0.0.1;Port=1;Database=unused;Username=unused";
+        config["ConfirmationEmailPolicy:RecipientHashKey"] = key;
+        if (setting is not null)
+            config[$"ConfirmationEmailPolicy:{setting}"] = value;
+
+        builder.Services.AddPersistence(config).AddScoped<IConfirmationEmailSender, RecordingEmailSender>();
+        return builder.Build();
+    }
+
+    [Fact]
+    public async Task RecipientKey_UsesIdentityNormalizationAndTheSharedSecretAcrossHosts()
+    {
+        var key = RandomNumberGenerator.GetBytes(32);
+        var encoded = Convert.ToBase64String(key);
+        using var first = BuildHost(encoded);
+        using var second = BuildHost(encoded, "MaxAttemptsPerJob", "4");
+        using var other = BuildHost(Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)));
+        foreach (var host in new[] { first, second, other })
+            await host.StartAsync(TestContext.Current.CancellationToken);
+
+        using var one = first.Services.CreateScope();
+        using var two = second.Services.CreateScope();
+        using var three = other.Services.CreateScope();
+        const string email = "jos\u00e9@example.test";
+        var normalized = one.ServiceProvider.GetRequiredService<UserManager<Persistence.Identity.ApplicationUser>>()
+            .NormalizeEmail(email)!;
+        var expected = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(normalized));
+        var generator = one.ServiceProvider.GetRequiredService<RecipientKeyGenerator>();
+        Assert.Equal(expected, generator.Generate(email));
+        Assert.Equal(expected, two.ServiceProvider.GetRequiredService<RecipientKeyGenerator>()
+            .Generate(" JOSE\u0301@EXAMPLE.TEST "));
+        Assert.NotEqual(expected, generator.Generate("other@example.test"));
+        Assert.NotEqual(expected, three.ServiceProvider.GetRequiredService<RecipientKeyGenerator>().Generate(email));
+        var options = two.ServiceProvider.GetRequiredService<IOptions<ConfirmationEmailPolicyOptions>>().Value;
+        Assert.Equal(4, options.MaxAttemptsPerJob);
+        Assert.False(JsonSerializer.Serialize(options).Contains(encoded, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("invalid-base64!")]
+    [InlineData("short")]
+    public async Task Startup_RejectsInvalidSecretWithoutDisclosingIt(string? key)
+    {
+        if (key == "short")
+            key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(31));
+        using var host = BuildHost(key);
+        var error = await Assert.ThrowsAsync<OptionsValidationException>(() =>
+            host.StartAsync(TestContext.Current.CancellationToken));
+        Assert.Contains("RecipientHashKey", error.Message);
+        if (key is not null)
+            Assert.False(error.ToString().Contains(key, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("MaxAttemptsPerJob", "0")]
+    [InlineData("InitialRetryDelay", "00:00:30")]
+    [InlineData("MaxRetryDelay", "00:00:30")]
+    [InlineData("JitterPercentage", "101")]
+    [InlineData("UnknownDeliveryCooldown", "00:00:30")]
+    [InlineData("RecipientDailyLimit", "4")]
+    [InlineData("GlobalHourlyLimit", "29")]
+    [InlineData("GlobalDailyLimit", "299")]
+    [InlineData("MaxActiveJobs", "0")]
+    [InlineData("AttemptRetentionHours", "24")]
+    [InlineData("CleanupInterval", "00:00:00")]
+    [InlineData("CleanupBatchSize", "0")]
+    public async Task InvalidPolicy_PreventsStartup(string setting, string value)
+    {
+        using var host = BuildHost(Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)), setting, value);
+        await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync(TestContext.Current.CancellationToken));
+    }
+}

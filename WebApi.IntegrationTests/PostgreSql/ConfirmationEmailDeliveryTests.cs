@@ -103,8 +103,8 @@ public sealed class ConfirmationEmailDeliveryTests(PostgreSqlFixture fixture)
         var lockId = Guid.NewGuid();
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO "ConfirmationEmailJobs"
-                ("Id","UserId","RegistrationExpiresAtUtc","CreatedAtUtc","Status","LockId","LockedUntilUtc")
-            SELECT {jobId},"Id","RegistrationExpiresAtUtc",now(),1,{lockId},now() + interval '90 seconds'
+                ("Id","UserId","RegistrationExpiresAtUtc","CreatedAtUtc","NextAttemptAtUtc","Status","LockId","LockedUntilUtc")
+            SELECT {jobId},"Id","RegistrationExpiresAtUtc",now(),now(),1,{lockId},now() + interval '90 seconds'
             FROM "AspNetUsers" WHERE "Id" = {user.Id}
             """, Cancellation);
         return (jobId, lockId);

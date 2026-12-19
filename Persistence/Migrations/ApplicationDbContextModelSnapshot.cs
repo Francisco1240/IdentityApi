@@ -125,10 +125,54 @@ namespace Persistence.Migrations
                     b.ToTable("AspNetUserTokens", (string)null);
                 });
 
+            modelBuilder.Entity("Persistence.Email.ConfirmationEmailAttempt", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("CompletedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("JobId")
+                        .HasColumnType("uuid");
+
+                    b.Property<short?>("Outcome")
+                        .HasColumnType("smallint");
+
+                    b.Property<byte[]>("RecipientKey")
+                        .IsRequired()
+                        .HasColumnType("bytea");
+
+                    b.Property<DateTimeOffset>("StartedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("StartedAtUtc");
+
+                    b.HasIndex("JobId", "StartedAtUtc");
+
+                    b.HasIndex("RecipientKey", "StartedAtUtc");
+
+                    b.ToTable("ConfirmationEmailAttempts", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_ConfirmationEmailAttempts_Completion", "(\"Outcome\" IS NULL) = (\"CompletedAtUtc\" IS NULL)\nAND (\"CompletedAtUtc\" IS NULL OR \"CompletedAtUtc\" >= \"StartedAtUtc\")");
+
+                            t.HasCheckConstraint("CK_ConfirmationEmailAttempts_Outcome", "\"Outcome\" IN (0, 1, 3, 4, 5, 6)");
+
+                            t.HasCheckConstraint("CK_ConfirmationEmailAttempts_RecipientKey", "octet_length(\"RecipientKey\") = 32");
+                        });
+                });
+
             modelBuilder.Entity("Persistence.Email.ConfirmationEmailJob", b =>
                 {
                     b.Property<Guid>("Id")
                         .HasColumnType("uuid");
+
+                    b.Property<short>("AttemptCount")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("smallint")
+                        .HasDefaultValue((short)0);
 
                     b.Property<DateTimeOffset?>("CompletedAtUtc")
                         .HasColumnType("timestamp with time zone");
@@ -146,6 +190,9 @@ namespace Persistence.Migrations
                     b.Property<DateTimeOffset?>("LockedUntilUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTimeOffset>("NextAttemptAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<DateTimeOffset>("RegistrationExpiresAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -157,26 +204,34 @@ namespace Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("CompletedAtUtc")
+                        .HasFilter("\"CompletedAtUtc\" IS NOT NULL");
+
                     b.HasIndex("UserId")
                         .IsUnique()
                         .HasDatabaseName("UX_ConfirmationEmailJobs_ActiveUser")
                         .HasFilter("\"Status\" IN (0, 1)");
-
-                    b.HasIndex("CreatedAtUtc", "Id")
-                        .HasFilter("\"Status\" = 0");
 
                     b.HasIndex("LockedUntilUtc", "Id")
                         .HasFilter("\"Status\" = 1");
 
                     b.HasIndex("UserId", "CreatedAtUtc");
 
+                    b.HasIndex("NextAttemptAtUtc", "CreatedAtUtc", "Id")
+                        .HasDatabaseName("IX_ConfirmationEmailJobs_Pending")
+                        .HasFilter("\"Status\" = 0");
+
                     b.ToTable("ConfirmationEmailJobs", null, t =>
                         {
+                            t.HasCheckConstraint("CK_ConfirmationEmailJobs_AttemptCount", "\"AttemptCount\" >= 0");
+
                             t.HasCheckConstraint("CK_ConfirmationEmailJobs_Completion", "(\"Status\" IN (0, 1)) = (\"CompletedAtUtc\" IS NULL)");
 
                             t.HasCheckConstraint("CK_ConfirmationEmailJobs_Expiry", "\"RegistrationExpiresAtUtc\" > \"CreatedAtUtc\"");
 
                             t.HasCheckConstraint("CK_ConfirmationEmailJobs_Failure", "\"FailureCode\" IS NULL OR (\"Status\" = 3 AND \"FailureCode\" IN\n('ConnectionFailed','AuthenticationFailed','TransientFailure','PermanentFailure','DeliveryUnknown'))");
+
+                            t.HasCheckConstraint("CK_ConfirmationEmailJobs_NextAttempt", "\"NextAttemptAtUtc\" >= \"CreatedAtUtc\"");
 
                             t.HasCheckConstraint("CK_ConfirmationEmailJobs_Reservation", "(\"Status\" = 1 AND \"LockId\" IS NOT NULL AND \"LockedUntilUtc\" IS NOT NULL)\nOR (\"Status\" <> 1 AND \"LockId\" IS NULL AND \"LockedUntilUtc\" IS NULL)");
 

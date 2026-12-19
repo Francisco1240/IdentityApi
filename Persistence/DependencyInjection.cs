@@ -37,6 +37,12 @@ namespace Persistence
             });
 
             services.TryAddSingleton(TimeProvider.System);
+            services.AddOptions<ConfirmationEmailPolicyOptions>()
+                .Bind(configuration.GetSection("ConfirmationEmailPolicy"))
+                .Validate(o => o.IsValid(), "Invalid confirmation email policy limits, intervals or retention.")
+                .Validate(o => o.HasValidKey(), "Configure ConfirmationEmailPolicy:RecipientHashKey as Base64 with at least 32 bytes.")
+                .ValidateOnStart();
+            services.AddScoped<RecipientKeyGenerator>();
             services.AddOptions<RegistrationOptions>().Bind(configuration.GetSection("Registration"))
                 .Validate(o => o.LifetimeDays is >= 1 and <= 365 && o.CleanupIntervalHours is >= 1 and <= 168 &&
                     o.CleanupBatchSize is >= 1 and <= 1000, "Invalid pending registration settings.")

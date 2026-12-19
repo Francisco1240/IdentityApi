@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Persistence;
+using Persistence.Email;
 using Persistence.Identity;
 
 namespace WebApi.IntegrationTests.PostgreSql;
@@ -51,6 +52,55 @@ public sealed class PersistenceTests(PostgreSqlFixture fixture)
         Assert.False(await db.Users.AnyAsync(u => u.Id == expired.Id, cancellation));
         Assert.True(await db.UserClaims.AnyAsync(c => c.UserId == protectedUser.Id, cancellation));
         Assert.Equal(0, await cleanup.DeleteBatchAsync(cancellation));
+    }
+
+    [Fact]
+    public async Task AttemptMigration_PreservesReservedJobAndHistorySurvivesAccountDeletion()
+    {
+        using var scope = fixture.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var migrator = db.GetService<IMigrator>();
+        var token = TestContext.Current.CancellationToken;
+        var jobId = Guid.NewGuid();
+        var lockId = Guid.NewGuid();
+        var user = new ApplicationUser { Email = $"attempt-{Guid.NewGuid():N}@example.test" };
+        try
+        {
+            await migrator.MigrateAsync("20261218192645_AddConfirmationEmailJobReservations", token);
+            db.Users.Add(user);
+            await db.SaveChangesAsync(token);
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO "ConfirmationEmailJobs"
+                    ("Id", "UserId", "CreatedAtUtc", "RegistrationExpiresAtUtc", "Status", "LockId", "LockedUntilUtc")
+                VALUES ({jobId}, {user.Id}, now() - interval '1 hour', now() + interval '1 day',
+                        1, {lockId}, now() + interval '90 seconds')
+                """, token);
+            await migrator.MigrateAsync(cancellationToken: token);
+            Assert.True(await db.Database.SqlQuery<bool>($"""
+                SELECT ("AttemptCount" = 0 AND "NextAttemptAtUtc" = "CreatedAtUtc"
+                    AND "Status" = 1 AND "LockId" = {lockId}) AS "Value"
+                FROM "ConfirmationEmailJobs" WHERE "Id" = {jobId}
+                """).SingleAsync(token));
+
+            await using var tx = await db.Database.BeginTransactionAsync(token);
+            var recipient = scope.ServiceProvider.GetRequiredService<RecipientKeyGenerator>().Generate(user.Email!);
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO "ConfirmationEmailAttempts" ("Id", "JobId", "RecipientKey", "StartedAtUtc")
+                VALUES ({lockId}, {jobId}, {recipient}, now())
+                """, token);
+            Assert.Equal(1, await db.Users.Where(u => u.Id == user.Id).ExecuteDeleteAsync(token));
+            Assert.True(await db.Database.SqlQuery<bool>($"""
+                SELECT (NOT EXISTS (SELECT FROM "ConfirmationEmailJobs" WHERE "Id" = {jobId})
+                    AND EXISTS (SELECT FROM "ConfirmationEmailAttempts"
+                        WHERE "Id" = {lockId} AND "JobId" = {jobId} AND "RecipientKey" = {recipient})) AS "Value"
+                """).SingleAsync(token));
+            await tx.RollbackAsync(token);
+        }
+        finally
+        {
+            await migrator.MigrateAsync(cancellationToken: CancellationToken.None);
+            await db.Users.Where(u => u.Id == user.Id).ExecuteDeleteAsync(CancellationToken.None);
+        }
     }
 
     [Fact]

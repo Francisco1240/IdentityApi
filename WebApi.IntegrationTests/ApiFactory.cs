@@ -25,6 +25,8 @@ public sealed class ApiFactory(string minimumLevel = "Information",
             configuration.AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["Email:FromName"] = "IdentityApi",
+                ["ConfirmationEmailPolicy:RecipientHashKey"] =
+                    Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)),
                 ["Email:FromAddress"] = "no-reply@example.test",
                 ["Email:ConfirmationUrl"] = "https://example.test/activate",
                 ["Smtp:Host"] = "127.0.0.1",

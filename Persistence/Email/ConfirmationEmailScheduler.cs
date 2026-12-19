@@ -46,8 +46,8 @@ internal sealed class ConfirmationEmailScheduler(ApplicationDbContext db, UserMa
                     FOR UPDATE
                 )
                 INSERT INTO "ConfirmationEmailJobs"
-                    ("Id", "UserId", "RegistrationExpiresAtUtc", "CreatedAtUtc", "Status")
-                SELECT {Guid.NewGuid()}, "Id", "RegistrationExpiresAtUtc", {now}, 0 FROM eligible
+                    ("Id", "UserId", "RegistrationExpiresAtUtc", "CreatedAtUtc", "NextAttemptAtUtc", "Status")
+                SELECT {Guid.NewGuid()}, "Id", "RegistrationExpiresAtUtc", {now}, {now}, 0 FROM eligible
                 ON CONFLICT ("UserId") WHERE "Status" IN (0, 1) DO NOTHING
                 """, cancellationToken);
             Record("resend", inserted == 1 ? "scheduled" : "unchanged");

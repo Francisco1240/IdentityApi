@@ -81,7 +81,7 @@ Limits are local to each process and reset on restart. IPv4-mapped IPv6 peers sh
 2. **4.5.2 — Secure activation** (implemented). Verify mailbox ownership before establishing the effective password. Prevent credential replacement through link reuse and define pending-account expiry before enabling sign-in.
 3. **4.5.3 — Transactional email scheduling** (producer implemented). Persist the registration and its activation job atomically. Deploy jointly with 4.5.4.
 4. **4.5.4 — Background delivery** (implemented). Each instance processes one job at a time using recoverable PostgreSQL reservations.
-5. **4.5.5 — Delivery safeguards.** Add recipient cooldowns, quotas, bounded retries and cleanup.
+5. **4.5.5 — Delivery safeguards.** Phase 4.5.5.1 adds the attempt schema, recipient keys and startup validation. Enforcement, retries and cleanup remain pending.
 6. **4.5.6 — Deployment checks.** Verify trusted proxies, telemetry, load and residual timing differences.
 7. **4.5.7 — Recovery and release verification.** Exercise restarts and concurrency and document delivery guarantees.
 
@@ -109,14 +109,22 @@ WebApi sets the Data Protection application name to `IdentityApi`. Outside Compo
 
 The scoped EF Identity store and UserRegistrationService share one ApplicationDbContext. On creation, the adapter stages a job with the new user ID before calling `UserManager.CreateAsync`. The store's single transactional SaveChanges inserts the user and dependent job in foreign-key order. Keep the store's automatic save and EF transaction behavior enabled. Rejecting the user detaches the staged job. Renewal uses an explicit transaction for the optimistic stamp/expiry update, cancellation of previous active jobs and insertion of the replacement. Rollback leaves the previous generation intact.
 
-`ConfirmationEmailJobs` stores Id, UserId, RegistrationExpiresAtUtc, CreatedAtUtc, Status and optional CompletedAtUtc. Processing rows alone have a LockId and LockedUntilUtc. A failed job can carry a FailureCode from a closed list. It stores no email, credentials, stamps, tokens, links or message bodies. Status values are Pending (0), Processing (1), Sent (2), Failed (3) and Cancelled (4). Only terminal rows have a completion time. The partial unique index permits one active row (0 or 1) per user. Other indexes order pending work and user history. User deletion cascades to its jobs.
+`ConfirmationEmailJobs` stores Id, UserId, RegistrationExpiresAtUtc, CreatedAtUtc, AttemptCount, NextAttemptAtUtc, Status and optional CompletedAtUtc. Processing rows alone have a LockId and LockedUntilUtc. A failed job can carry a FailureCode from a closed list. It stores no email, credentials, stamps, tokens, links or message bodies. Status values are Pending (0), Processing (1), Sent (2), Failed (3) and Cancelled (4). Only terminal rows have a completion time. The partial unique index permits one active row (0 or 1) per user. Other indexes order pending work and user history. User deletion cascades to its jobs.
+
+### Attempt history (phase 4.5.5.1)
+
+The `AddConfirmationEmailAttempts` migration initializes old and new jobs with zero counted attempts and the creation time as the next attempt time. Existing job states and leases remain intact. Stop old writers before upgrading because inserts must now supply the next attempt time. The consumer still uses its original reservation order and does not yet authorize, record or retry attempts.
+
+`ConfirmationEmailAttempts` retains only the reservation UUID, historical job UUID, pseudonymous 32-byte recipient key, timestamps and optional outcome. There are no cascading references to accounts or jobs. An unfinished attempt has neither completion time nor outcome. No historical sends are inferred. Rolling back drops the new history.
+
+The `ConfirmationEmailPolicy` section in `WebApi/appsettings.json` lists the configurable defaults. The settings are validated at startup. Quotas, cooldown, queue capacity, retry delays and retention are not enforced in this phase.
 
 The expiry snapshot identifies the registration generation at PostgreSQL timestamp precision. Activation clears the user's expiry. Renewal atomically cancels active jobs, clears their reservations and stages the replacement. A link already in transit can become obsolete. Activation still checks eligibility and the native Identity token.
 
 ### Coordinated cutover
 
 1. Pause registration and resend traffic. Drain existing HTTP/SMTP operations and stop all direct-send instances.
-2. Apply the reviewed `AddConfirmationEmailJobs` and `AddConfirmationEmailJobReservations` migrations in order with consumers stopped. There is no historical backfill. The second migration returns any legacy Processing rows without an owner to Pending and adds an index for expired leases.
+2. Apply the reviewed `AddConfirmationEmailJobs`, `AddConfirmationEmailJobReservations` and `AddConfirmationEmailAttempts` migrations in order with consumers and writers stopped. The second migration returns any legacy Processing rows without an owner to Pending and adds an index for expired leases. The third prepares job scheduling metadata and creates an empty history.
 3. Deploy the producer and the 4.5.4 consumer together. Verify one controlled request through delivery before reopening public traffic. Existing links remain valid and eligible historical accounts can request a resend.
 4. Never run both delivery paths concurrently. If rollback is needed, pause intake, preserve the table and reconcile outstanding jobs and uncertain SMTP outcomes before re-enabling direct delivery. The Down migration drops the queue.
 
@@ -183,15 +191,18 @@ The existing MTP package overrides remain. No VSTest adapter is required. Visual
 
 ## Independent local configuration
 
-Copy `.env.example` to `.env` only when no local file already exists, and configure an independent password:
+Copy `.env.example` to `.env` only when no local file already exists. Configure an independent password and a persistent recipient key.
 
 ```dotenv
 POSTGRES_DB=IdentityApiDb
 POSTGRES_USER=identityapi
 POSTGRES_PASSWORD=<YOUR_STRONG_LOCAL_PASSWORD>
+ConfirmationEmailPolicy__RecipientHashKey=<BASE64_OF_AT_LEAST_32_RANDOM_BYTES>
 ```
 
-`.env` is ignored by Git and excluded from the Docker build context. Never commit credentials or print resolved Compose configuration. The API does not load `.env` directly; Compose supplies the connection string.
+`.env` is ignored by Git and excluded from the Docker build context. Never commit credentials or print resolved Compose configuration. Compose supplies both settings. When running the API directly, provide the key through the environment or the `ConfirmationEmailPolicy:RecipientHashKey` development user secret.
+
+Generate the key once per environment using a cryptographically secure random generator. Store it in a protected secret store, separate from Data Protection and SMTP credentials. All replicas and restarts must use the same value. Startup fails on missing, malformed or short keys. HMAC-SHA256 covers the UTF-8 bytes of the trimmed, Identity-normalized address. Changing the key breaks continuity with previous recipient history. Coordinate rotation before replacing it. Keep both the secret and pseudonymous identifiers out of logs and telemetry.
 
 Compose inserts the password into a connection string. Use a long random alphanumeric password for this setup; dotenv quoting does not escape connection-string delimiters. Changing `.env` does not change the password of an already initialized PostgreSQL role.
 
@@ -214,7 +225,7 @@ Keep `name: identityapi`. The `-p` flag and `COMPOSE_PROJECT_NAME` can override 
 
 Mailpit captures development mail without forwarding it. Its ports bind to loopback and it has no persistent volume. Mailpit periodically prunes messages above 100 or older than one hour. Messages contain sensitive links, so use only test recipients and clear the inbox after testing. API startup and readiness do not depend on Mailpit.
 
-For direct host execution, configure `ConnectionStrings:Database` in the dedicated `IdentityApi-<GUID>` User Secrets store:
+For direct host execution, set `ConfirmationEmailPolicy:RecipientHashKey` in the dedicated `IdentityApi-<GUID>` User Secrets store alongside `ConnectionStrings:Database`. Use the same recipient key as Compose when sharing the database. The connection string format is
 
 ```text
 Host=127.0.0.1;Port=5433;Database=IdentityApiDb;Username=identityapi;Password=<PASSWORD>
