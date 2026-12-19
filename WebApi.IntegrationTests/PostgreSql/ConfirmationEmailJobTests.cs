@@ -112,12 +112,12 @@ public sealed class ConfirmationEmailJobTests(PostgreSqlFixture fixture)
             await Task.WhenAll(ResendAsync(), ResendAsync(), ResendAsync());
             Assert.Equal(new short[] { 0 }, await StatesAsync(db, user.Id));
             await db.Database.ExecuteSqlInterpolatedAsync($"""
-                UPDATE "ConfirmationEmailJobs" SET "Status" = 1 WHERE "UserId" = {user.Id}
+                UPDATE "ConfirmationEmailJobs" SET "Status" = 1, "LockId" = gen_random_uuid(), "LockedUntilUtc" = now() WHERE "UserId" = {user.Id}
                 """, Cancellation);
             await ResendAsync();
             Assert.Equal(new short[] { 1 }, await StatesAsync(db, user.Id));
             await db.Database.ExecuteSqlInterpolatedAsync($"""
-                UPDATE "ConfirmationEmailJobs" SET "Status" = 2, "CompletedAtUtc" = now()
+                UPDATE "ConfirmationEmailJobs" SET "Status" = 2, "LockId" = NULL, "LockedUntilUtc" = NULL, "CompletedAtUtc" = now()
                 WHERE "UserId" = {user.Id}
                 """, Cancellation);
             await ResendAsync();

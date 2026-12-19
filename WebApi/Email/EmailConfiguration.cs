@@ -21,6 +21,11 @@ public static class EmailConfiguration
                 "Check SMTP host, port, required TLS mode, credentials and timeout (1-30 seconds).")
             .ValidateOnStart();
 
+        services.AddOptions<ConfirmationEmailWorkerOptions>()
+            .Bind(configuration.GetSection("ConfirmationEmailWorker"))
+            .Validate(options => options.IsValid(), "Invalid activation worker intervals or lease duration.")
+            .ValidateOnStart();
+
         services.AddScoped<IConfirmationEmailSender, SmtpConfirmationEmailSender>();
         return services;
     }

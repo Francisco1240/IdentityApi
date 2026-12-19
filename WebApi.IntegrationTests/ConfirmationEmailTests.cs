@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using Application.Abstractions.Email;
+using Outcome = Application.Abstractions.Email.ConfirmationEmailDeliveryOutcome;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
@@ -51,6 +52,9 @@ public sealed class ConfirmationEmailTests
     [InlineData(true, "Email:ConfirmationUrl", "http://app.example.test/confirm")]
     [InlineData(true, "Email:ConfirmationUrl", "https://user@host.test/confirm#other")]
     [InlineData(true, "Smtp:Username", "missing-password")]
+    [InlineData(true, "ConfirmationEmailWorker:PollingInterval", "00:00:00")]
+    [InlineData(true, "ConfirmationEmailWorker:LeaseDuration", "00:00:40")]
+    [InlineData(true, "ConfirmationEmailWorker:ErrorDelay", "00:00:00")]
     [InlineData(true, "Smtp:Timeout", "00:00:31")]
     [InlineData(false, "Smtp:Host", "external.example.test")]
     public async Task UnsafeSettings_PreventStartup(bool production, string key, string value)
@@ -65,8 +69,10 @@ public sealed class ConfirmationEmailTests
         Assert.Same(staticLogger, Log.Logger);
     }
 
-    [Fact]
-    public async Task AcceptedMessage_HasOneInternationalRecipientAndMatchingLinksEvenWhenQuitFails()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SubmittedMessage_DistinguishesLostReplyFromFailedQuit(bool acknowledge)
     {
         await using var factory = new ApiFactory();
         using var identityScope = factory.Services.CreateScope();
@@ -83,9 +89,9 @@ public sealed class ConfirmationEmailTests
         using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         guard.CancelAfter(TimeSpan.FromSeconds(15));
 
-        var receipt = ReceiveMessageAsync(server, guard.Token);
+        var receipt = ReceiveMessageAsync(server, acknowledge, guard.Token);
         var result = await sender.SendAsync(Recipient, user.Id, code, guard.Token);
-        Assert.True(result.IsSuccess);
+        Assert.Equal(acknowledge ? Outcome.Accepted : Outcome.DeliveryUnknown, result);
         using var message = await receipt;
         Assert.Equal(Recipient, Assert.Single(message.To.Mailboxes).Address);
         Assert.Equal("sender@example.test", Assert.Single(message.From.Mailboxes).Address);
@@ -97,8 +103,8 @@ public sealed class ConfirmationEmailTests
         AssertSafeLogs(Recipient, token, code);
     }
 
-    // Capture a real MIME message over loopback. Drop the connection after accepting DATA.
-    private static async Task<MimeMessage> ReceiveMessageAsync(TcpListener server, CancellationToken cancellation)
+    // Drop the connection either before acknowledging DATA or after receiving QUIT.
+    private static async Task<MimeMessage> ReceiveMessageAsync(TcpListener server, bool acknowledge, CancellationToken cancellation)
     {
         using var client = await server.AcceptTcpClientAsync(cancellation);
         using var stream = client.GetStream();
@@ -125,8 +131,11 @@ public sealed class ConfirmationEmailTests
             data.Append(line.StartsWith("..", StringComparison.Ordinal) ? line[1..] : line).Append("\r\n");
         }
 
-        await writer.WriteLineAsync("250 Accepted");
-        Assert.Equal("QUIT", await reader.ReadLineAsync(cancellation));
+        if (acknowledge)
+        {
+            await writer.WriteLineAsync("250 Accepted");
+            Assert.Equal("QUIT", await reader.ReadLineAsync(cancellation));
+        }
         using var buffer = new MemoryStream(Encoding.UTF8.GetBytes(data.ToString()));
         return await MimeMessage.LoadAsync(buffer, cancellation);
     }
@@ -151,13 +160,15 @@ public sealed class ConfirmationEmailTests
         Assert.StartsWith("EHLO ", await reader.ReadLineAsync(guard.Token));
         await stream.WriteAsync("250 private-server-message\r\n"u8.ToArray(), guard.Token);
 
-        Assert.Equal(ConfirmationEmailErrors.DeliveryFailed, (await sending).Error);
+        Assert.Equal(Outcome.PermanentFailure, await sending);
         Assert.Null(await reader.ReadLineAsync(guard.Token));
         AssertSafeLogs("private-server-message", recipient, "test-only-code");
     }
 
-    [Fact]
-    public async Task RejectedRecipient_DoesNotExposeServerDiagnostics()
+    [Theory]
+    [InlineData(450, Outcome.TransientFailure)]
+    [InlineData(550, Outcome.PermanentFailure)]
+    public async Task RejectedRecipient_DoesNotExposeServerDiagnostics(int status, Outcome outcome)
     {
         using var server = new TcpListener(IPAddress.Loopback, 0);
         server.Start();
@@ -177,7 +188,7 @@ public sealed class ConfirmationEmailTests
         Assert.StartsWith("MAIL FROM:", await reader.ReadLineAsync(guard.Token));
         await stream.WriteAsync("250 OK\r\n"u8.ToArray(), guard.Token);
         Assert.StartsWith("RCPT TO:", await reader.ReadLineAsync(guard.Token));
-        var rejection = Encoding.UTF8.GetBytes($"550 private-server-message {Recipient} test-only-code\r\n");
+        var rejection = Encoding.UTF8.GetBytes($"{status} private-server-message {Recipient} test-only-code\r\n");
         await stream.WriteAsync(rejection, guard.Token);
         // MailKit resets the transaction after a recipient rejection.
         if (await reader.ReadLineAsync(guard.Token) == "RSET")
@@ -185,8 +196,8 @@ public sealed class ConfirmationEmailTests
             await stream.WriteAsync("250 OK\r\n"u8.ToArray(), guard.Token);
         }
 
-        Assert.Equal(ConfirmationEmailErrors.DeliveryFailed, (await sending).Error);
-        Assert.Contains(_logs.Events, e => e.RenderMessage().Contains("Rejected", StringComparison.Ordinal));
+        Assert.Equal(outcome, await sending);
+        Assert.Contains(_logs.Events, e => e.RenderMessage().Contains(outcome.ToString(), StringComparison.Ordinal));
         AssertSafeLogs("private-server-message", Recipient, "test-only-code");
     }
 
@@ -213,7 +224,7 @@ public sealed class ConfirmationEmailTests
         else
         {
             var result = await sending.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-            Assert.Equal(ConfirmationEmailErrors.DeliveryFailed, result.Error);
+            Assert.Equal(Outcome.ConnectionFailed, result);
             AssertSafeLogs(Recipient, "test-only-code");
         }
     }
@@ -234,7 +245,7 @@ public sealed class ConfirmationEmailTests
         })
         {
             var result = await sender.SendAsync(address, Guid.NewGuid(), code, TestContext.Current.CancellationToken);
-            Assert.Equal(ConfirmationEmailErrors.DeliveryFailed, result.Error);
+            Assert.Equal(Outcome.PermanentFailure, result);
         }
         Assert.False(server.Pending());
     }

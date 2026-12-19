@@ -1,6 +1,6 @@
 using System.Text.Encodings.Web;
 using Application.Abstractions.Email;
-using Domain.Shared;
+using Outcome = Application.Abstractions.Email.ConfirmationEmailDeliveryOutcome;
 using MailKit;
 using MailKit.Net.Smtp;
 using Microsoft.Extensions.Options;
@@ -13,7 +13,7 @@ internal sealed class SmtpConfirmationEmailSender(
     IOptions<SmtpOptions> smtpOptions,
     ILogger<SmtpConfirmationEmailSender> logger) : IConfirmationEmailSender
 {
-    public async Task<Result> SendAsync(
+    public async Task<Outcome> SendAsync(
         string recipient,
         Guid userId,
         string code,
@@ -25,12 +25,13 @@ internal sealed class SmtpConfirmationEmailSender(
             !code.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ||
             !EmailOptions.IsSingleMailbox(recipient))
         {
-            return Result.Failure(ConfirmationEmailErrors.DeliveryFailed);
+            return Outcome.PermanentFailure;
         }
 
         var smtp = smtpOptions.Value;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(smtp.Timeout);
+        var sending = false;
         var accepted = false;
 
         try
@@ -44,7 +45,7 @@ internal sealed class SmtpConfirmationEmailSender(
                                    message.To.Mailboxes.Single().IsInternational;
             if (format.International && !client.Capabilities.Contains(SmtpCapability.UTF8))
             {
-                return DeliveryFailure("SmtpUtf8Unavailable");
+                return DeliveryFailure(Outcome.PermanentFailure);
             }
 
             if (!string.IsNullOrEmpty(smtp.Username))
@@ -52,35 +53,41 @@ internal sealed class SmtpConfirmationEmailSender(
                 await client.AuthenticateAsync(smtp.Username, smtp.Password!, budget.Token);
             }
 
+            budget.Token.ThrowIfCancellationRequested();
+            sending = true;
             await client.SendAsync(format, message, budget.Token);
             accepted = true;
             await client.DisconnectAsync(true, budget.Token);
-            return Result.Success();
+            return Outcome.Accepted;
         }
         catch (Exception) when (accepted)
         {
             // The server already accepted DATA. A failed QUIT must not trigger a duplicate.
             logger.LogWarning("SMTP disconnect failed after message acceptance.");
-            return Result.Success();
+            return Outcome.Accepted;
         }
         catch (Exception exception)
         {
             // SMTP replies and exceptions can contain credentials, recipients or message data.
-            cancellationToken.ThrowIfCancellationRequested();
-            return DeliveryFailure(budget.IsCancellationRequested ? "Timeout" : exception switch
+            if (!sending)
+                cancellationToken.ThrowIfCancellationRequested();
+
+            return DeliveryFailure(exception switch
             {
-                SmtpCommandException => "Rejected",
-                MailKit.Security.AuthenticationException => "Authentication",
-                MailKit.Security.SslHandshakeException => "Tls",
-                _ => "Transport"
+                SmtpCommandException e when (int)e.StatusCode is >= 400 and < 500 => Outcome.TransientFailure,
+                SmtpCommandException e when (int)e.StatusCode is >= 500 and < 600 => Outcome.PermanentFailure,
+                _ when sending => Outcome.DeliveryUnknown,
+                MailKit.Security.AuthenticationException => Outcome.AuthenticationFailed,
+                MailKit.Security.SslHandshakeException or NotSupportedException => Outcome.PermanentFailure,
+                _ => Outcome.ConnectionFailed
             });
         }
     }
 
-    private Result DeliveryFailure(string category)
+    private Outcome DeliveryFailure(Outcome category)
     {
         logger.LogWarning("Confirmation email delivery failed ({Category}).", category);
-        return Result.Failure(ConfirmationEmailErrors.DeliveryFailed);
+        return category;
     }
 
     private MimeMessage CreateMessage(string recipient, Guid userId, string code)

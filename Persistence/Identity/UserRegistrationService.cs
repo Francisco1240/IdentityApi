@@ -95,6 +95,8 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
                     (j.Status == ConfirmationEmailJobStatus.Pending || j.Status == ConfirmationEmailJobStatus.Processing))
                 .ExecuteUpdateAsync(update => update
                     .SetProperty(j => j.Status, ConfirmationEmailJobStatus.Cancelled)
+                    .SetProperty(j => j.LockId, (Guid?)null)
+                    .SetProperty(j => j.LockedUntilUtc, (DateTimeOffset?)null)
                     .SetProperty(j => j.CompletedAtUtc, now), cancellationToken);
 
             replacement = StageJob(existing, now);

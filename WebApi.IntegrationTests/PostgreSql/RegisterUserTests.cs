@@ -11,6 +11,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Persistence;
 using Persistence.Identity;
+using Persistence.Email;
 using Serilog.Formatting.Compact;
 
 namespace WebApi.IntegrationTests.PostgreSql;
@@ -72,9 +73,9 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
             .Send(new RegisterUserCommand($" {email} "), TestContext.Current.CancellationToken);
         Assert.True(result.IsSuccess);
         Assert.Empty(GetSender(scope).Messages);
-        // Exercise activation separately. The registration handler never invokes delivery.
-        var delivery = scope.ServiceProvider.GetRequiredService<IConfirmationEmailDelivery>();
-        await delivery.SendByIdAsync(result.Value.UserId, TestContext.Current.CancellationToken);
+        Assert.Equal(1, await PendingJobsAsync(scope.ServiceProvider.GetRequiredService<ApplicationDbContext>(), result.Value.UserId));
+        var processor = scope.ServiceProvider.GetRequiredService<ConfirmationEmailJobProcessor>();
+        Assert.True(await processor.ProcessNextAsync(TimeSpan.FromSeconds(90), TestContext.Current.CancellationToken));
         var message = Assert.Single(GetSender(scope).Messages);
         Assert.Equal(result.Value.UserId, message.UserId);
         Assert.Equal(email, message.Recipient);
@@ -94,7 +95,7 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
         Assert.Equal(RegistrationErrors.AccountAlreadyExists, duplicate.Error);
         Assert.Empty(GetSender(readScope).Messages);
         var db = readScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        Assert.Equal(1, await PendingJobsAsync(db, saved.Id));
+        Assert.Equal(0, await PendingJobsAsync(db, saved.Id));
 
         var confirmation = await readScope.ServiceProvider.GetRequiredService<ISender>()
             .Send(new ActivateAccountCommand(message.UserId, message.Code, Password), TestContext.Current.CancellationToken);
@@ -204,8 +205,8 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
         try
         {
             var first = await sender.Send(command, cancellation);
-            var delivery = scope.ServiceProvider.GetRequiredService<IConfirmationEmailDelivery>();
-            await delivery.SendByIdAsync(first.Value.UserId, cancellation);
+            var processor = scope.ServiceProvider.GetRequiredService<ConfirmationEmailJobProcessor>();
+            Assert.True(await processor.ProcessNextAsync(TimeSpan.FromSeconds(90), cancellation));
             var original = Assert.Single(GetSender(scope).Messages);
             var id = first.Value.UserId;
             await db.Users.Where(u => u.Id == id).ExecuteUpdateAsync(update =>
@@ -220,9 +221,9 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
             var states = await db.Database.SqlQuery<short>($"""
                 SELECT "Status" AS "Value" FROM "ConfirmationEmailJobs" WHERE "UserId" = {id}
                 """).ToListAsync(cancellation);
-            Assert.Equal(new short[] { 0, 4 }, states.Order());
+            Assert.Equal(new short[] { 0, 2 }, states.Order());
             Assert.Single(GetSender(scope).Messages);
-            await delivery.SendByIdAsync(id, cancellation);
+            Assert.True(await processor.ProcessNextAsync(TimeSpan.FromSeconds(90), cancellation));
             var messages = GetSender(scope).Messages;
             Assert.Equal(2, messages.Count);
             var stale = await sender.Send(new ActivateAccountCommand(id, original.Code, Password), cancellation);

@@ -73,7 +73,7 @@ public sealed class IdentityCompositionTests
         using var scope = provider.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var job = db.Model.GetEntityTypes().Single(e => e.GetTableName() == "ConfirmationEmailJobs");
-        Assert.Equal(new[] { "CompletedAtUtc", "CreatedAtUtc", "Id", "RegistrationExpiresAtUtc", "Status", "UserId" },
+        Assert.Equal(new[] { "CompletedAtUtc", "CreatedAtUtc", "FailureCode", "Id", "LockId", "LockedUntilUtc", "RegistrationExpiresAtUtc", "Status", "UserId" },
             job.GetProperties().Select(p => p.Name).Order(StringComparer.Ordinal));
         var fk = Assert.Single(job.GetForeignKeys());
         Assert.Equal(typeof(ApplicationUser), fk.PrincipalEntityType.ClrType);

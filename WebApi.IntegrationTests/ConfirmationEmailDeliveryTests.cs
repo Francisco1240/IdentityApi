@@ -17,8 +17,8 @@ public sealed class ConfirmationEmailDeliveryTests
         Assert.NotSame(delivery, other.ServiceProvider.GetRequiredService<IConfirmationEmailDelivery>());
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            delivery.SendByIdAsync(Guid.NewGuid(), new CancellationToken(true)));
-        Assert.True((await delivery.SendByIdAsync(Guid.Empty, TestContext.Current.CancellationToken)).IsSuccess);
+            delivery.SendReservedAsync(Guid.NewGuid(), Guid.NewGuid(), new CancellationToken(true)));
+        Assert.Equal(ConfirmationEmailDeliveryOutcome.Ineligible, await delivery.SendReservedAsync(Guid.NewGuid(), Guid.Empty, TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -30,8 +30,8 @@ public sealed class ConfirmationEmailDeliveryTests
         // Fail the lookup locally without opening a database connection.
         await scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().DisposeAsync();
 
-        var result = await delivery.SendByIdAsync(Guid.NewGuid(), TestContext.Current.CancellationToken);
+        var result = await delivery.SendReservedAsync(Guid.NewGuid(), Guid.NewGuid(), TestContext.Current.CancellationToken);
 
-        Assert.Same(ConfirmationEmailErrors.DeliveryFailed, result.Error);
+        Assert.Equal(ConfirmationEmailDeliveryOutcome.TransientFailure, result);
     }
 }

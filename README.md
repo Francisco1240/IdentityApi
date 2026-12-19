@@ -4,7 +4,7 @@
 
 IdentityApi derives from ApiBase v1.4.0. The Country/Person sample domain and its HTTP endpoints have been removed. ASP.NET Core Identity now provides the user/role persistence foundation; authentication endpoints and OpenIddict are not implemented. This is a development baseline, not a production deployment configuration.
 
-**Deployment gate for Phase 4.5.3.** Ship this producer together with the Phase 4.5.4 consumer. This version persists activation requests but does not send email from HTTP or run an email worker. Running it alone leaves jobs pending until a compatible consumer starts or the registrations expire.
+**Deployment of phases 4.5.3 and 4.5.4.** Deploy the outbox producer and consumer together after both schema migrations. Stop direct-send instances before starting workers. HTTP requests only schedule work.
 
 ## Architecture
 
@@ -80,7 +80,7 @@ Limits are local to each process and reset on restart. IPv4-mapped IPv6 peers sh
 1. **4.5.1 — HTTP protection** (implemented). Bound public requests independently of account state.
 2. **4.5.2 — Secure activation** (implemented). Verify mailbox ownership before establishing the effective password. Prevent credential replacement through link reuse and define pending-account expiry before enabling sign-in.
 3. **4.5.3 — Transactional email scheduling** (producer implemented). Persist the registration and its activation job atomically. Deploy jointly with 4.5.4.
-4. **4.5.4 — Background delivery.** Process jobs through a scoped consumer hosted by a BackgroundService, with recoverable reservations.
+4. **4.5.4 — Background delivery** (implemented). Each instance processes one job at a time using recoverable PostgreSQL reservations.
 5. **4.5.5 — Delivery safeguards.** Add recipient cooldowns, quotas, bounded retries and cleanup.
 6. **4.5.6 — Deployment checks.** Verify trusted proxies, telemetry, load and residual timing differences.
 7. **4.5.7 — Recovery and release verification.** Exercise restarts and concurrency and document delivery guarantees.
@@ -105,18 +105,18 @@ WebApi sets the Data Protection application name to `IdentityApi`. Outside Compo
 
 **Pending before production — Data Protection keys.** The development volume provides persistence and filesystem permissions. Configure explicit encryption at rest and protected backups before deployment. Replicas in the same environment must share a key ring. Isolate key storage across environments and from ApiBase. Never commit keys or log token values.
 
-## Activation outbox (Phase 4.5.3)
+## Activation outbox (phases 4.5.3 and 4.5.4)
 
 The scoped EF Identity store and UserRegistrationService share one ApplicationDbContext. On creation, the adapter stages a job with the new user ID before calling `UserManager.CreateAsync`. The store's single transactional SaveChanges inserts the user and dependent job in foreign-key order. Keep the store's automatic save and EF transaction behavior enabled. Rejecting the user detaches the staged job. Renewal uses an explicit transaction for the optimistic stamp/expiry update, cancellation of previous active jobs and insertion of the replacement. Rollback leaves the previous generation intact.
 
-`ConfirmationEmailJobs` contains only UUIDs (Id, UserId), RegistrationExpiresAtUtc, CreatedAtUtc, Status and optional CompletedAtUtc. It stores no email, credentials, stamps, tokens, links or message bodies. Status values are Pending (0), Processing (1), Sent (2), Failed (3) and Cancelled (4). Only terminal rows have a completion time. The partial unique index permits one active row (0 or 1) per user. Other indexes order pending work and user history. User deletion cascades to its jobs.
+`ConfirmationEmailJobs` stores Id, UserId, RegistrationExpiresAtUtc, CreatedAtUtc, Status and optional CompletedAtUtc. Processing rows alone have a LockId and LockedUntilUtc. A failed job can carry a FailureCode from a closed list. It stores no email, credentials, stamps, tokens, links or message bodies. Status values are Pending (0), Processing (1), Sent (2), Failed (3) and Cancelled (4). Only terminal rows have a completion time. The partial unique index permits one active row (0 or 1) per user. Other indexes order pending work and user history. User deletion cascades to its jobs.
 
-The expiry snapshot identifies the registration generation at PostgreSQL timestamp precision. Activation clears the user's expiry and invalidates outstanding work without a second activation write. The future consumer must reload the persisted user, reject missing, confirmed, password-bearing, expired or mismatched generations, then generate the token immediately before sending. Durable scheduling does not guarantee inbox delivery or exactly-once SMTP acceptance.
+The expiry snapshot identifies the registration generation at PostgreSQL timestamp precision. Activation clears the user's expiry. Renewal atomically cancels active jobs, clears their reservations and stages the replacement. A link already in transit can become obsolete. Activation still checks eligibility and the native Identity token.
 
 ### Coordinated cutover
 
 1. Pause registration and resend traffic. Drain existing HTTP/SMTP operations and stop all direct-send instances.
-2. Apply the reviewed `AddConfirmationEmailJobs` migration once. It creates an empty table without backfilling prior accounts or replaying previously accepted SMTP operations.
+2. Apply the reviewed `AddConfirmationEmailJobs` and `AddConfirmationEmailJobReservations` migrations in order with consumers stopped. There is no historical backfill. The second migration returns any legacy Processing rows without an owner to Pending and adds an index for expired leases.
 3. Deploy the producer and the 4.5.4 consumer together. Verify one controlled request through delivery before reopening public traffic. Existing links remain valid and eligible historical accounts can request a resend.
 4. Never run both delivery paths concurrently. If rollback is needed, pause intake, preserve the table and reconcile outstanding jobs and uncertain SMTP outcomes before re-enabling direct delivery. The Down migration drops the queue.
 
@@ -124,9 +124,23 @@ The `IdentityApi.Activation` meter reports `identity.activation.scheduling` with
 
 ## Confirmation email delivery
 
-The standalone delivery adapter remains available for transport tests and later worker integration. Application defines `IConfirmationEmailDelivery`. Its scoped implementation in Persistence looks up an unconfirmed, passwordless account with a future registration expiry by ID through `UserManager.Users`. The read ignores tracked changes and uses only the stored address. Missing, expired, unmanaged or already confirmed accounts return success without sending. For a pending account, Identity generates a native token. The service encodes it as Base64Url and calls `IConfirmationEmailSender`. Repeating delivery leaves the security stamp unchanged, so earlier valid links remain usable until expiration or invalidation.
+Each `ConfirmationEmailWorker` runs a sequential loop. Every iteration creates a DI scope. `ConfirmationEmailJobProcessor` claims one pending or expired Processing row using a single PostgreSQL statement with `FOR UPDATE SKIP LOCKED` and `UPDATE ... RETURNING`, ordered by creation time and ID. Each claim assigns a new random LockId and a database-clock deadline. Completion or release requires the same job ID, Processing status and unexpired LockId. A stale worker cannot overwrite another reservation. No database transaction spans SMTP.
 
-A 30-second cancellation budget covers lookup, token generation and SMTP. The SMTP timeout runs within the remaining budget. The service checks cancellation before and after native token generation, which has no cancellation parameter. Cancellation supplied directly to the delivery service propagates before acceptance. Other failures return `ConfirmationEmail.DeliveryFailed` without exposing the address, token or internal diagnostics.
+The scoped `IConfirmationEmailDelivery` checks ownership, the persisted address, matching unexpired registration generation, unconfirmed email and absence of a password before generating the native Identity token. It checks eligibility, address and security stamp again before handing the Base64Url code to MailKit. Ineligible work becomes Cancelled. Tokens and links exist only in memory during processing. Replicas must share the protected Data Protection key ring and application name.
+
+Worker settings are validated at startup.
+
+| Setting | Default | Allowed range |
+|---|---|---|
+| `ConfirmationEmailWorker__PollingInterval` | 5 s | 1–60 s when idle |
+| `ConfirmationEmailWorker__ErrorDelay` | 10 s | 1–300 s after a processing exception |
+| `ConfirmationEmailWorker__LeaseDuration` | 90 s | 50–600 s |
+
+Each claim and completion has its own 5-second cancellation budget. Lookup, token generation and SMTP share 30 seconds, with the SMTP timeout nested inside. The minimum lease includes a 10-second margin. Cancellation is cooperative. The native token generator is synchronous from the caller's cancellation perspective. Shutdown stops new claims, releases unstarted work to Pending and lets an in-flight transport finish within the remaining budget. Completion uses a fresh token independent of shutdown. The host shutdown budget is 45 seconds.
+
+**Duplicate delivery risk.** Sent means SMTP accepted the message. A failed QUIT preserves acceptance. If the final reply is lost during submission, the worker records Failed with DeliveryUnknown. It does not automatically resubmit a recorded failure. A crash or failed completion write after SMTP acceptance can leave Processing behind. An expired reservation can then be reclaimed and send a duplicate. LockId protects database state only. SMTP delivery is not exactly once.
+
+The `IdentityApi.Activation` meter also publishes `identity.activation.jobs` (reservation, recovery, lost ownership and outcomes) and `identity.activation.processing` (seconds). Inspect failed jobs and unknown outcomes before manual intervention. Keep addresses, job and user IDs, lock values, tokens, raw replies and exception details out of telemetry. SMTP availability does not gate health checks.
 
 ### POST /api/users/resend-confirmation
 
@@ -140,7 +154,7 @@ The handler passes the trimmed address to `IConfirmationEmailScheduler`. Identit
 
 Application defines `IConfirmationEmailSender`. WebApi provides a scoped MailKit adapter that accepts one recipient, a user ID and an already encoded confirmation code. It creates text and HTML alternatives with the same link. The link uses the configured frontend URL and a fragment containing `userId` and `code`. The sender never derives the URL from request headers. The development URL `http://localhost:5173/activate` is a placeholder for a future frontend.
 
-WebApi validates both options sections at startup without contacting SMTP. Configure the following keys through environment variables or the appropriate secret store. The production defaults deliberately leave the address, URL and SMTP host unset.
+WebApi validates email, SMTP and worker options at startup without contacting SMTP. Configure the following keys through environment variables or the appropriate secret store. The production defaults deliberately leave the address, URL and SMTP host unset.
 
 | Setting | Policy |
 | --- | --- |
@@ -151,7 +165,7 @@ WebApi validates both options sections at startup without contacting SMTP. Confi
 | `Smtp__Username`, `Smtp__Password` | Configure both securely for authentication, or omit both for an anonymous relay. Never commit credentials. |
 | `Smtp__Timeout` | Total time budget from 1 to 30 seconds, default `00:00:10` |
 
-The sender propagates caller cancellation before acceptance. Timeout, rejection and connection failures return `ConfirmationEmail.DeliveryFailed`. Logs contain only sanitized failure categories. Do not enable SMTP protocol logging or link tracking. International mailboxes require SMTPUTF8 support. A successful result means the server accepted the message. A failed disconnect after acceptance preserves success. There are no automatic retries.
+Explicit SMTP 4xx and 5xx rejections map to TransientFailure and PermanentFailure respectively. Other recognized failures include ConnectionFailed and AuthenticationFailed. The sender logs only bounded categories. Keep SMTP protocol logging and link tracking disabled. International mailboxes require SMTPUTF8 support.
 
 ## Toolchain
 
@@ -381,7 +395,7 @@ The PostgreSQL regression test forces an activation write to fail and checks rol
 
 **Email delivery.** Mailpit is for development only. Before deployment, verify the sending domain and test the chosen provider's TLS certificate chain, SMTPUTF8 support, delivery and bounce handling. SMTP acceptance alone cannot guarantee inbox delivery. A timeout after submitting a message can leave delivery uncertain. Retrying blindly can send duplicates.
 
-Registration and resend persist work without waiting for SMTP. Worker reservations, bounded retries and quotas remain pending. Do not deploy this producer alone.
+Registration and resend persist work without waiting for SMTP. Recipient cooldowns, bounded retries, quotas and terminal job retention remain pending for phase 4.5.5.
 
 **Account enumeration and abuse.** IP and concurrency limits reduce request volume. Database lookups and writes can still produce timing differences. Measure those differences before exposure and enforce recipient cooldowns and delivery quotas without logging addresses.
 

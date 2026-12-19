@@ -24,6 +24,8 @@ internal sealed class PostgreSqlApiFactory(string connectionString) : WebApplica
         builder.UseSetting("DataProtection:KeysPath", string.Empty);
         builder.ConfigureTestServices(services =>
         {
+            // Producer tests inspect pending work. Consumer tests run the processor explicitly.
+            services.Remove(services.Single(d => d.ImplementationType == typeof(WebApi.BackgroundServices.ConfirmationEmailWorker)));
             services.AddDataProtection().UseEphemeralDataProtectionProvider();
             services.AddScoped<IConfirmationEmailSender, RecordingEmailSender>();
             services.AddSingleton<ILogEventSink>(Logs);

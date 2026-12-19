@@ -136,6 +136,16 @@ namespace Persistence.Migrations
                     b.Property<DateTimeOffset>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("FailureCode")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<Guid?>("LockId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("LockedUntilUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<DateTimeOffset>("RegistrationExpiresAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -155,6 +165,9 @@ namespace Persistence.Migrations
                     b.HasIndex("CreatedAtUtc", "Id")
                         .HasFilter("\"Status\" = 0");
 
+                    b.HasIndex("LockedUntilUtc", "Id")
+                        .HasFilter("\"Status\" = 1");
+
                     b.HasIndex("UserId", "CreatedAtUtc");
 
                     b.ToTable("ConfirmationEmailJobs", null, t =>
@@ -162,6 +175,10 @@ namespace Persistence.Migrations
                             t.HasCheckConstraint("CK_ConfirmationEmailJobs_Completion", "(\"Status\" IN (0, 1)) = (\"CompletedAtUtc\" IS NULL)");
 
                             t.HasCheckConstraint("CK_ConfirmationEmailJobs_Expiry", "\"RegistrationExpiresAtUtc\" > \"CreatedAtUtc\"");
+
+                            t.HasCheckConstraint("CK_ConfirmationEmailJobs_Failure", "\"FailureCode\" IS NULL OR (\"Status\" = 3 AND \"FailureCode\" IN\n('ConnectionFailed','AuthenticationFailed','TransientFailure','PermanentFailure','DeliveryUnknown'))");
+
+                            t.HasCheckConstraint("CK_ConfirmationEmailJobs_Reservation", "(\"Status\" = 1 AND \"LockId\" IS NOT NULL AND \"LockedUntilUtc\" IS NOT NULL)\nOR (\"Status\" <> 1 AND \"LockId\" IS NULL AND \"LockedUntilUtc\" IS NULL)");
 
                             t.HasCheckConstraint("CK_ConfirmationEmailJobs_Status", "\"Status\" IN (0, 1, 2, 3, 4)");
                         });

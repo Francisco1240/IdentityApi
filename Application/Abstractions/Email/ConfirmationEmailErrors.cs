@@ -8,9 +8,4 @@ public static class ConfirmationEmailErrors
         "ConfirmationEmail.SchedulingUnavailable",
         "The request cannot be processed right now.",
         ErrorType.Failure);
-
-    public static readonly Error DeliveryFailed = new(
-        "ConfirmationEmail.DeliveryFailed",
-        "The confirmation email could not be sent.",
-        ErrorType.Failure);
 }

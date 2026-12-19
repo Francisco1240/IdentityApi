@@ -55,6 +55,8 @@ public sealed class ApiFactory(string minimumLevel = "Information",
             }));
         builder.ConfigureTestServices(services =>
         {
+            // Producer tests inspect pending work. Consumer tests run the processor explicitly.
+            services.Remove(services.Single(d => d.ImplementationType == typeof(WebApi.BackgroundServices.ConfirmationEmailWorker)));
             // Only key persistence tests use a private temporary directory.
             if (keysPath is null)
             {

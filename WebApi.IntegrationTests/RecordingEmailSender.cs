@@ -1,14 +1,14 @@
 using Application.Abstractions.Email;
-using Domain.Shared;
+using Outcome = Application.Abstractions.Email.ConfirmationEmailDeliveryOutcome;
 
 namespace WebApi.IntegrationTests;
 
 internal sealed class RecordingEmailSender : IConfirmationEmailSender
 {
     public List<(string Recipient, Guid UserId, string Code)> Messages { get; } = [];
-    public Func<CancellationToken, Task<Result>> OnSend { get; set; } = _ => Task.FromResult(Result.Success());
+    public Func<CancellationToken, Task<Outcome>> OnSend { get; set; } = _ => Task.FromResult(Outcome.Accepted);
 
-    public Task<Result> SendAsync(string recipient, Guid userId, string code, CancellationToken cancellationToken)
+    public Task<Outcome> SendAsync(string recipient, Guid userId, string code, CancellationToken cancellationToken)
     {
         Messages.Add((recipient, userId, code));
         return OnSend(cancellationToken);

@@ -66,6 +66,7 @@ namespace Persistence
             services.AddScoped<IUserRegistrationService, UserRegistrationService>();
             services.AddScoped<IAccountActivationService, AccountActivationService>();
             services.AddScoped<IConfirmationEmailDelivery, ConfirmationEmailDelivery>();
+            services.AddScoped<ConfirmationEmailJobProcessor>();
             services.AddScoped<IConfirmationEmailScheduler, ConfirmationEmailScheduler>();
 
             return services;

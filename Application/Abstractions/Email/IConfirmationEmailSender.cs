@@ -1,10 +1,8 @@
-using Domain.Shared;
-
 namespace Application.Abstractions.Email;
 
 public interface IConfirmationEmailSender
 {
-    Task<Result> SendAsync(
+    Task<ConfirmationEmailDeliveryOutcome> SendAsync(
         string recipient,
         Guid userId,
         string code,

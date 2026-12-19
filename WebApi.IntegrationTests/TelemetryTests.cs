@@ -83,6 +83,11 @@ public sealed class TelemetryTests
             using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
 
             Assert.Equal(status, (int)response.StatusCode);
+            // TestServer can complete the response before the server activity reaches OnEnd.
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(3));
+            while (!capture.Activities.Any(a => a.TraceId == traceId && a.Kind == ActivityKind.Server))
+                await Task.Delay(10, deadline.Token);
             var span = Assert.Single(capture.Activities, a => a.TraceId == traceId && a.Kind == ActivityKind.Server);
             Assert.Equal(route, span.GetTagItem("http.route"));
             Assert.Null(span.GetTagItem("url.path"));

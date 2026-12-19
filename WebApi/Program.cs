@@ -27,6 +27,8 @@ try
     builder.Services.AddConfirmationEmail(builder.Configuration, builder.Environment);
     builder.Services.AddUserRateLimiting();
     builder.Services.AddHostedService<PendingRegistrationCleanupWorker>();
+    builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(45));
+    builder.Services.AddHostedService<ConfirmationEmailWorker>();
 
     var protection = builder.Services.AddDataProtection().SetApplicationName("IdentityApi");
     var keysPath = builder.Configuration["DataProtection:KeysPath"];
