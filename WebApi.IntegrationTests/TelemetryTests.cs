@@ -52,7 +52,7 @@ public sealed class TelemetryTests
         using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
 
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
-        var span = Assert.Single(capture.Activities, a => a.TraceId == traceId && a.Kind == ActivityKind.Server);
+        var span = await capture.SingleServerSpanAsync(traceId, TestContext.Current.CancellationToken);
         Assert.Equal("GET", span.GetTagItem("http.request.method"));
         Assert.Equal("test/infrastructure/{id:guid}", span.GetTagItem("http.route"));
         Assert.Equal("0123456789abcdef", span.ParentSpanId.ToString());
@@ -83,12 +83,7 @@ public sealed class TelemetryTests
             using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
 
             Assert.Equal(status, (int)response.StatusCode);
-            // TestServer can complete the response before the server activity reaches OnEnd.
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-            deadline.CancelAfter(TimeSpan.FromSeconds(3));
-            while (!capture.Activities.Any(a => a.TraceId == traceId && a.Kind == ActivityKind.Server))
-                await Task.Delay(10, deadline.Token);
-            var span = Assert.Single(capture.Activities, a => a.TraceId == traceId && a.Kind == ActivityKind.Server);
+            var span = await capture.SingleServerSpanAsync(traceId, TestContext.Current.CancellationToken);
             Assert.Equal(route, span.GetTagItem("http.route"));
             Assert.Null(span.GetTagItem("url.path"));
             Assert.Null(span.GetTagItem("url.query"));
@@ -139,5 +134,16 @@ public sealed class TelemetryTests
 internal sealed class CaptureActivities : BaseProcessor<Activity>
 {
     public ConcurrentBag<Activity> Activities { get; } = [];
+
+    public async Task<Activity> SingleServerSpanAsync(ActivityTraceId traceId, CancellationToken cancellationToken)
+    {
+        // TestServer can complete the response before the server activity reaches OnEnd.
+        bool Matches(Activity span) => span.TraceId == traceId && span.Kind == ActivityKind.Server;
+        var started = Stopwatch.GetTimestamp();
+        while (!Activities.Any(Matches) && Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(3))
+            await Task.Delay(10, cancellationToken);
+        return Assert.Single(Activities, Matches);
+    }
+
     public override void OnEnd(Activity activity) => Activities.Add(activity);
 }

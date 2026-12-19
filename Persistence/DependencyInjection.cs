@@ -43,6 +43,8 @@ namespace Persistence
                 .Validate(o => o.HasValidKey(), "Configure ConfirmationEmailPolicy:RecipientHashKey as Base64 with at least 32 bytes.")
                 .ValidateOnStart();
             services.AddScoped<RecipientKeyGenerator>();
+            services.AddScoped<ConfirmationEmailAttemptLimiter>();
+            services.AddScoped<IRecipientAvailability>(provider => provider.GetRequiredService<ConfirmationEmailAttemptLimiter>());
             services.AddOptions<RegistrationOptions>().Bind(configuration.GetSection("Registration"))
                 .Validate(o => o.LifetimeDays is >= 1 and <= 365 && o.CleanupIntervalHours is >= 1 and <= 168 &&
                     o.CleanupBatchSize is >= 1 and <= 1000, "Invalid pending registration settings.")

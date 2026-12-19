@@ -8,5 +8,6 @@ public enum ConfirmationEmailDeliveryOutcome
     ConnectionFailed = 3,
     AuthenticationFailed = 4,
     TransientFailure = 5,
-    PermanentFailure = 6
+    PermanentFailure = 6,
+    Deferred = 7
 }

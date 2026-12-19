@@ -10,13 +10,15 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using Persistence;
+using Persistence.Email;
 using Persistence.Identity;
 
 namespace WebApi.IntegrationTests;
 
 public sealed class UserRegistrationServiceTests
 {
-    private static ServiceProvider CreateProvider(IdentityResult result, Exception? exception = null)
+    private static ServiceProvider CreateProvider(IdentityResult result, Exception? exception = null,
+        DateTimeOffset? blockedUntil = null)
     {
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
@@ -25,6 +27,7 @@ public sealed class UserRegistrationServiceTests
         }).Build();
         var services = new ServiceCollection().AddLogging().AddPersistence(configuration);
         services.AddScoped<IConfirmationEmailSender, RecordingEmailSender>();
+        services.AddScoped<IRecipientAvailability>(_ => new RecipientAvailability(blockedUntil));
         services.AddScoped<UserManager<ApplicationUser>>(provider => new ControlledUserManager(provider, result, exception));
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
     }
@@ -147,6 +150,28 @@ public sealed class UserRegistrationServiceTests
         Assert.Null(((ControlledUserManager)scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>()).Created);
     }
 
+    [Fact]
+    public async Task RecipientCooldown_DefersTheInitialJobWithoutChangingRegistration()
+    {
+        var next = DateTimeOffset.UtcNow.AddMinutes(5);
+        using var provider = CreateProvider(IdentityResult.Success, blockedUntil: next);
+        using var scope = provider.CreateScope();
+        var services = scope.ServiceProvider;
+        var result = await services.GetRequiredService<IUserRegistrationService>()
+            .RegisterAsync("user@example.test", TestContext.Current.CancellationToken);
+        var manager = Assert.IsType<ControlledUserManager>(services.GetRequiredService<UserManager<ApplicationUser>>());
+        Assert.True(result.IsSuccess);
+        Assert.True(manager.MatchingJobStaged);
+        Assert.Equal(next, manager.NextAttemptAtUtc);
+        Assert.Empty(Assert.IsType<RecordingEmailSender>(services.GetRequiredService<IConfirmationEmailSender>()).Messages);
+    }
+
+    private sealed class RecipientAvailability(DateTimeOffset? blockedUntil) : IRecipientAvailability
+    {
+        public Task<DateTimeOffset?> BlockedUntilAsync(string email, CancellationToken cancellationToken) =>
+            Task.FromResult(blockedUntil);
+    }
+
     private sealed class ControlledUserManager(IServiceProvider provider, IdentityResult result, Exception? exception)
         : UserManager<ApplicationUser>(provider.GetRequiredService<IUserStore<ApplicationUser>>(),
             provider.GetRequiredService<IOptions<IdentityOptions>>(), provider.GetRequiredService<IPasswordHasher<ApplicationUser>>(),
@@ -157,6 +182,7 @@ public sealed class UserRegistrationServiceTests
         private readonly ApplicationDbContext _context = provider.GetRequiredService<ApplicationDbContext>();
         public ApplicationUser? Created { get; private set; }
         public bool MatchingJobStaged { get; private set; }
+        public DateTimeOffset? NextAttemptAtUtc { get; private set; }
         public override Task<ApplicationUser?> FindByEmailAsync(string email) => Task.FromResult<ApplicationUser?>(null);
 
         public override Task<IdentityResult> CreateAsync(ApplicationUser user)
@@ -164,6 +190,7 @@ public sealed class UserRegistrationServiceTests
             Created = user;
             var job = Assert.Single(_context.ChangeTracker.Entries(), entry =>
                 entry.Metadata.GetTableName() == "ConfirmationEmailJobs");
+            NextAttemptAtUtc = (DateTimeOffset?)job.Property("NextAttemptAtUtc").CurrentValue;
             MatchingJobStaged = job.State == EntityState.Added &&
                 Equals(job.Property("UserId").CurrentValue, user.Id) &&
                 Equals(job.Property("RegistrationExpiresAtUtc").CurrentValue, user.RegistrationExpiresAtUtc);

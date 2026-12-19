@@ -17,8 +17,7 @@ public sealed class TelemetryTests(PostgreSqlFixture fixture)
         using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var server = Assert.Single(fixture.Traces.Activities,
-            a => a.TraceId == traceId && a.Kind == ActivityKind.Server);
+        var server = await fixture.Traces.SingleServerSpanAsync(traceId, TestContext.Current.CancellationToken);
         Assert.Contains(fixture.Traces.Activities, a => a.TraceId == traceId &&
             a.Source.Name == "Npgsql" && a.Kind == ActivityKind.Client &&
             a.ParentSpanId == server.SpanId && Equals(a.GetTagItem("db.system.name"), "postgresql"));

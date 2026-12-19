@@ -19,7 +19,7 @@ public sealed class ConfirmationEmailDeliveryTests(PostgreSqlFixture fixture)
     private static CancellationToken Cancellation => TestContext.Current.CancellationToken;
 
     [Fact]
-    public async Task RepeatedDelivery_UsesStoredMailboxAndKeepsBothTokensValidWithoutWrites()
+    public async Task OneAuthorizationPerLock_UsesStoredMailboxAndLeavesIdentityUnchanged()
     {
         await WithAccountAsync(async (services, user, sender) =>
         {
@@ -33,24 +33,20 @@ public sealed class ConfirmationEmailDeliveryTests(PostgreSqlFixture fixture)
             user.Email = "unsaved@example.test";
 
             Assert.Equal(Outcome.Accepted, await delivery.SendReservedAsync(jobId, lockId, Cancellation));
-            Assert.Equal(Outcome.Accepted, await delivery.SendReservedAsync(jobId, lockId, Cancellation));
+            Assert.Equal(Outcome.Ineligible, await delivery.SendReservedAsync(jobId, lockId, Cancellation));
 
             Assert.Equal("unsaved@example.test", user.Email);
             var saved = await db.Users.AsNoTracking().SingleAsync(u => u.Id == user.Id, Cancellation);
             Assert.Equal(stamp, saved.SecurityStamp);
             Assert.Equal(version, saved.ConcurrencyStamp);
             Assert.False(saved.EmailConfirmed);
-            Assert.Equal(2, sender.Messages.Count);
-            Assert.True(sender.Messages[0].Code != sender.Messages[1].Code);
-            foreach (var message in sender.Messages)
-            {
-                Assert.Equal(email, message.Recipient);
-                Assert.Equal(saved.Id, message.UserId);
-                var bytes = WebEncoders.Base64UrlDecode(message.Code);
-                Assert.True(WebEncoders.Base64UrlEncode(bytes) == message.Code);
-                Assert.True(await users.VerifyUserTokenAsync(saved, TokenOptions.DefaultProvider,
-                    "IdentityApi.AccountActivation.v1", Encoding.UTF8.GetString(bytes)));
-            }
+            var message = Assert.Single(sender.Messages);
+            Assert.Equal(email, message.Recipient);
+            Assert.Equal(saved.Id, message.UserId);
+            var bytes = WebEncoders.Base64UrlDecode(message.Code);
+            Assert.True(WebEncoders.Base64UrlEncode(bytes) == message.Code);
+            Assert.True(await users.VerifyUserTokenAsync(saved, TokenOptions.DefaultProvider,
+                "IdentityApi.AccountActivation.v1", Encoding.UTF8.GetString(bytes)));
         });
     }
 
@@ -75,7 +71,7 @@ public sealed class ConfirmationEmailDeliveryTests(PostgreSqlFixture fixture)
     }
 
     [Fact]
-    public async Task SenderFailures_AreSanitizedAndShutdownDrainsInFlightSend()
+    public async Task UnhandledSenderFailure_IsSanitizedAndConsumesOneAttempt()
     {
         await WithAccountAsync(async (services, user, sender) =>
         {
@@ -84,15 +80,11 @@ public sealed class ConfirmationEmailDeliveryTests(PostgreSqlFixture fixture)
             sender.OnSend = _ => throw new InvalidOperationException(user.Email);
             Assert.Equal(Outcome.DeliveryUnknown, await delivery.SendReservedAsync(jobId, lockId, Cancellation));
 
-            using var caller = CancellationTokenSource.CreateLinkedTokenSource(Cancellation);
-            sender.OnSend = token =>
-            {
-                caller.Cancel();
-                token.ThrowIfCancellationRequested();
-                return Task.FromResult(Outcome.Accepted);
-            };
-            Assert.Equal(Outcome.Accepted, await delivery.SendReservedAsync(jobId, lockId, caller.Token));
-            Assert.Equal(2, sender.Messages.Count);
+            Assert.Single(sender.Messages);
+            var db = services.GetRequiredService<ApplicationDbContext>();
+            Assert.Equal((short)1, await db.Database.SqlQuery<short>($"""
+                SELECT "AttemptCount" AS "Value" FROM "ConfirmationEmailJobs" WHERE "Id" = {jobId}
+                """).SingleAsync(Cancellation));
         });
     }
 

@@ -9,7 +9,7 @@ using Npgsql;
 namespace Persistence.Email;
 
 internal sealed class ConfirmationEmailScheduler(ApplicationDbContext db, UserManager<ApplicationUser> users,
-    TimeProvider clock) : IConfirmationEmailScheduler
+    IRecipientAvailability availability) : IConfirmationEmailScheduler
 {
     private static readonly Meter Meter = new("IdentityApi.Activation");
     private static readonly Counter<long> Requests = Meter.CreateCounter<long>("identity.activation.scheduling");
@@ -31,25 +31,25 @@ internal sealed class ConfirmationEmailScheduler(ApplicationDbContext db, UserMa
     {
         cancellationToken.ThrowIfCancellationRequested();
         var normalized = users.NormalizeEmail(email);
-        var now = clock.GetUtcNow();
         try
         {
-            // Lock and recheck the persisted registration in the same statement as the insert.
-            // The partial unique index arbitrates concurrent requests without aborting the transaction.
+            // Serialize with authorization for this account. Read the history after the lock wait.
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                SELECT 1 FROM "AspNetUsers" WHERE "NormalizedEmail" = {normalized} FOR UPDATE
+                """, cancellationToken);
+            var blocked = await availability.BlockedUntilAsync(email, cancellationToken) is not null;
             var inserted = await db.Database.ExecuteSqlInterpolatedAsync($"""
-                WITH eligible AS (
-                    SELECT "Id", "RegistrationExpiresAtUtc"
-                    FROM "AspNetUsers"
-                    WHERE "NormalizedEmail" = {normalized}
-                      AND NOT "EmailConfirmed" AND "PasswordHash" IS NULL
-                      AND "Email" IS NOT NULL AND "RegistrationExpiresAtUtc" > {now}
-                    FOR UPDATE
-                )
                 INSERT INTO "ConfirmationEmailJobs"
                     ("Id", "UserId", "RegistrationExpiresAtUtc", "CreatedAtUtc", "NextAttemptAtUtc", "Status")
-                SELECT {Guid.NewGuid()}, "Id", "RegistrationExpiresAtUtc", {now}, {now}, 0 FROM eligible
+                SELECT {Guid.NewGuid()}, "Id", "RegistrationExpiresAtUtc", statement_timestamp(), statement_timestamp(), 0
+                FROM "AspNetUsers"
+                WHERE NOT {blocked} AND "NormalizedEmail" = {normalized}
+                  AND NOT "EmailConfirmed" AND "PasswordHash" IS NULL
+                  AND "Email" IS NOT NULL AND "RegistrationExpiresAtUtc" > statement_timestamp()
                 ON CONFLICT ("UserId") WHERE "Status" IN (0, 1) DO NOTHING
                 """, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
             Record("resend", inserted == 1 ? "scheduled" : "unchanged");
             return Result.Success();
         }

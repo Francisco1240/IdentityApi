@@ -93,11 +93,15 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
             }
 
             var successor = Sender(other);
-            successor.OnSend = _ => Task.FromResult(Outcome.DeliveryUnknown);
             var checkedOwnership = false;
             sender.OnSend = async token =>
             {
                 Assert.Null(db.Database.CurrentTransaction);
+                Assert.True(await store.Database.SqlQuery<bool>($"""
+                    SELECT EXISTS (SELECT 1 FROM "ConfirmationEmailJobs" j
+                        JOIN "ConfirmationEmailAttempts" a ON a."Id" = j."LockId" AND a."JobId" = j."Id"
+                        WHERE j."UserId" = {id} AND j."AttemptCount" = 1 AND a."Outcome" IS NULL) AS "Value"
+                    """).SingleAsync(token));
                 Assert.False(await second.ProcessNextAsync(Lease, token));
                 // The lease is committed and another session can update it during SMTP.
                 Assert.Equal(1, await store.Database.ExecuteSqlInterpolatedAsync($"""
@@ -111,13 +115,49 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
             Assert.True(await processor.ProcessNextAsync(Lease, Token));
             Assert.True(checkedOwnership);
             Assert.Single(sender.Messages);
-            Assert.Single(successor.Messages);
+            Assert.Empty(successor.Messages);
             Assert.True(await db.Database.SqlQuery<bool>($"""
-                SELECT ("Status" = 3 AND "FailureCode" = 'DeliveryUnknown' AND "LockId" IS NULL
-                    AND "LockedUntilUtc" IS NULL AND "CompletedAtUtc" IS NOT NULL) AS "Value"
-                FROM "ConfirmationEmailJobs" WHERE "UserId" = {id}
+                SELECT (j."Status" = 0 AND j."AttemptCount" = 1 AND j."LockId" IS NULL
+                    AND j."LockedUntilUtc" IS NULL AND j."NextAttemptAtUtc" > now()
+                    AND a."Outcome" = 1 AND a."CompletedAtUtc" IS NOT NULL) AS "Value"
+                FROM "ConfirmationEmailJobs" j JOIN "ConfirmationEmailAttempts" a ON a."JobId" = j."Id"
+                WHERE j."UserId" = {id}
                 """).SingleAsync(Token));
             Assert.False(await second.ProcessNextAsync(Lease, Token));
+        });
+    }
+
+    [Fact]
+    public async Task FailedAttemptInsert_RollsBackCounterAndNeverInvokesSmtp()
+    {
+        await WithJobAsync(async (db, id, processor, sender) =>
+        {
+            await db.Database.ExecuteSqlRawAsync("""
+                CREATE FUNCTION reject_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    RAISE EXCEPTION 'private-attempt-marker';
+                END; $$;
+                CREATE TRIGGER reject_attempt AFTER INSERT ON "ConfirmationEmailAttempts"
+                FOR EACH ROW EXECUTE FUNCTION reject_attempt();
+                """, Token);
+            try
+            {
+                var error = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => processor.ProcessNextAsync(Lease, Token));
+                Assert.Equal("P0001", error.SqlState);
+                Assert.Empty(sender.Messages);
+                Assert.True(await db.Database.SqlQuery<bool>($"""
+                    SELECT (j."AttemptCount" = 0 AND NOT EXISTS (
+                        SELECT 1 FROM "ConfirmationEmailAttempts" a WHERE a."JobId" = j."Id")) AS "Value"
+                    FROM "ConfirmationEmailJobs" j WHERE j."UserId" = {id}
+                    """).SingleAsync(Token));
+            }
+            finally
+            {
+                await db.Database.ExecuteSqlRawAsync("""
+                    DROP TRIGGER reject_attempt ON "ConfirmationEmailAttempts";
+                    DROP FUNCTION reject_attempt();
+                    """, CancellationToken.None);
+            }
         });
     }
 

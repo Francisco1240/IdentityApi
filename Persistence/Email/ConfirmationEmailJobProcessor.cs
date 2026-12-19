@@ -45,6 +45,13 @@ public sealed class ConfirmationEmailJobProcessor(ApplicationDbContext db, IConf
             outcome = null;
         }
 
+        if (outcome == Outcome.Deferred)
+        {
+            Duration.Record(Stopwatch.GetElapsedTime(started).TotalSeconds);
+            Count("deferred");
+            return true;
+        }
+
         var status = outcome switch
         {
             null => ConfirmationEmailJobStatus.Pending,
@@ -56,7 +63,15 @@ public sealed class ConfirmationEmailJobProcessor(ApplicationDbContext db, IConf
 
         // The scope owns no open transaction. Persist even when the host is stopping.
         using var finish = new CancellationTokenSource(WriteTimeout);
+        // Complete the historical attempt even if renewal or deletion superseded the job.
+        var attemptOutcome = outcome is null or Outcome.Ineligible ? (short?)null : (short)outcome.Value;
         var updated = await db.Database.ExecuteSqlInterpolatedAsync($"""
+            WITH completed AS (
+                UPDATE "ConfirmationEmailAttempts"
+                SET "CompletedAtUtc" = GREATEST(statement_timestamp(), "StartedAtUtc"), "Outcome" = {attemptOutcome}
+                WHERE "Id" = {lockId} AND "JobId" = {reservation.Id} AND "CompletedAtUtc" IS NULL
+                  AND {attemptOutcome.HasValue}
+            )
             UPDATE "ConfirmationEmailJobs"
             SET "Status" = {(short)status}, "LockId" = NULL, "LockedUntilUtc" = NULL,
                 "CompletedAtUtc" = CASE WHEN {outcome.HasValue} THEN now() ELSE NULL END,
@@ -85,8 +100,9 @@ public sealed class ConfirmationEmailJobProcessor(ApplicationDbContext db, IConf
             WITH candidate AS (
                 SELECT "Id", "Status" = 1 AS "Recovered"
                 FROM "ConfirmationEmailJobs"
-                WHERE "Status" = 0 OR ("Status" = 1 AND "LockedUntilUtc" <= now())
-                ORDER BY "CreatedAtUtc", "Id"
+                WHERE ("Status" = 0 AND "NextAttemptAtUtc" <= now())
+                    OR ("Status" = 1 AND "LockedUntilUtc" <= now())
+                ORDER BY "NextAttemptAtUtc", "CreatedAtUtc", "Id"
                 LIMIT 1 FOR UPDATE SKIP LOCKED
             )
             UPDATE "ConfirmationEmailJobs" AS j

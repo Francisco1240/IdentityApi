@@ -10,7 +10,8 @@ namespace Persistence.Identity;
 
 internal sealed class ConfirmationEmailDelivery(
     UserManager<ApplicationUser> users,
-    IConfirmationEmailSender sender, ApplicationDbContext db) : IConfirmationEmailDelivery
+    IConfirmationEmailSender sender, ApplicationDbContext db,
+    ConfirmationEmailAttemptLimiter limiter) : IConfirmationEmailDelivery
 {
     internal static readonly TimeSpan DeliveryTimeout = TimeSpan.FromSeconds(30);
 
@@ -22,7 +23,8 @@ internal sealed class ConfirmationEmailDelivery(
 
         using var budget = new CancellationTokenSource(DeliveryTimeout);
         using var lookup = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, budget.Token);
-        var sending = false;
+        ApplicationUser? user;
+        string code;
         try
         {
             // The expiry snapshot identifies the registration generation, even across renewals.
@@ -35,28 +37,36 @@ internal sealed class ConfirmationEmailDelivery(
                                account.RegistrationExpiresAtUtc == job.RegistrationExpiresAtUtc &&
                                !account.EmailConfirmed && account.PasswordHash == null
                            select account;
-            var user = await eligible.SingleOrDefaultAsync(lookup.Token);
+            user = await eligible.SingleOrDefaultAsync(lookup.Token);
             if (user is null || string.IsNullOrWhiteSpace(user.Email))
                 return Outcome.Ineligible;
 
             var token = await users.GenerateUserTokenAsync(user, TokenOptions.DefaultProvider, AccountActivationService.Purpose);
-            var code = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(token));
-            if (!await eligible.AnyAsync(u => u.SecurityStamp == user.SecurityStamp && u.Email == user.Email, lookup.Token))
-                return Outcome.Ineligible;
-
-            // Drain an in-flight send on shutdown, within the original delivery budget.
+            code = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(token));
             lookup.Token.ThrowIfCancellationRequested();
-            sending = true;
+        }
+        catch (Exception)
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+            return Outcome.TransientFailure;
+        }
+
+        // A failed or ambiguous database commit must never reach SMTP. The worker
+        // handles persistence errors independently from transport failures.
+        using var authorization = CancellationTokenSource.CreateLinkedTokenSource(lookup.Token);
+        authorization.CancelAfter(TimeSpan.FromSeconds(5));
+        var decision = await limiter.AuthorizeAsync(jobId, lockId, user, authorization.Token);
+        if (decision != AttemptAuthorization.Granted)
+            return decision == AttemptAuthorization.Deferred ? Outcome.Deferred : Outcome.Ineligible;
+
+        try
+        {
+            // Drain a committed send on shutdown within the original delivery budget.
             return await sender.SendAsync(user.Email, user.Id, code, budget.Token);
         }
         catch (Exception)
         {
-            // Never propagate provider or SMTP diagnostics to the host.
-            if (sending)
-                return Outcome.DeliveryUnknown;
-
-            stoppingToken.ThrowIfCancellationRequested();
-            return Outcome.TransientFailure;
+            return Outcome.DeliveryUnknown;
         }
     }
 }

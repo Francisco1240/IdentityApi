@@ -11,7 +11,7 @@ using Npgsql;
 namespace Persistence.Identity;
 
 internal sealed class UserRegistrationService(UserManager<ApplicationUser> users, ApplicationDbContext context,
-    TimeProvider clock, IOptions<RegistrationOptions> settings)
+    TimeProvider clock, IOptions<RegistrationOptions> settings, IRecipientAvailability availability)
     : IUserRegistrationService
 {
     public async Task<Result<RegisterUserResponse>> RegisterAsync(
@@ -34,6 +34,7 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
 
     private async Task<Result<RegisterUserResponse>> CreateOrRenewAsync(string email, CancellationToken cancellationToken)
     {
+        var blockedUntil = await availability.BlockedUntilAsync(email, cancellationToken);
         var now = clock.GetUtcNow();
         var user = new ApplicationUser
         {
@@ -44,7 +45,7 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
 
         // The EF Identity store calls SaveChanges on this same scoped context. Stage the
         // dependent first so the FK-ordered user and job inserts share its atomic save.
-        var job = StageJob(user, now);
+        var job = StageJob(user, now, blockedUntil);
         IdentityResult? result = null;
         try
         {
@@ -99,7 +100,8 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
                     .SetProperty(j => j.LockedUntilUtc, (DateTimeOffset?)null)
                     .SetProperty(j => j.CompletedAtUtc, now), cancellationToken);
 
-            replacement = StageJob(existing, now);
+            blockedUntil = await availability.BlockedUntilAsync(existing.Email!, cancellationToken);
+            replacement = StageJob(existing, now, blockedUntil);
             await context.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             committed = true;
@@ -115,14 +117,18 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
         }
     }
 
-    private ConfirmationEmailJob StageJob(ApplicationUser user, DateTimeOffset now)
+    private ConfirmationEmailJob StageJob(ApplicationUser user, DateTimeOffset now, DateTimeOffset? blockedUntil)
     {
+        var next = blockedUntil > now ? blockedUntil.Value : now;
+        var expiredBeforeSend = next >= user.RegistrationExpiresAtUtc;
         var job = new ConfirmationEmailJob
         {
             UserId = user.Id,
             RegistrationExpiresAtUtc = user.RegistrationExpiresAtUtc!.Value,
             CreatedAtUtc = now,
-            NextAttemptAtUtc = now
+            NextAttemptAtUtc = next,
+            Status = expiredBeforeSend ? ConfirmationEmailJobStatus.Cancelled : ConfirmationEmailJobStatus.Pending,
+            CompletedAtUtc = expiredBeforeSend ? now : null
         };
         context.Add(job);
         return job;

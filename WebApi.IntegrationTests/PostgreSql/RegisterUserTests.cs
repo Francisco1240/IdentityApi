@@ -223,6 +223,14 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
                 """).ToListAsync(cancellation);
             Assert.Equal(new short[] { 0, 2 }, states.Order());
             Assert.Single(GetSender(scope).Messages);
+            Assert.False(await processor.ProcessNextAsync(TimeSpan.FromSeconds(90), cancellation));
+            // Advance the persisted history and the scheduled date past the recipient cooldown.
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE "ConfirmationEmailAttempts" SET "StartedAtUtc" = "StartedAtUtc" - interval '2 minutes',
+                    "CompletedAtUtc" = "CompletedAtUtc" - interval '2 minutes'
+                WHERE "JobId" IN (SELECT "Id" FROM "ConfirmationEmailJobs" WHERE "UserId" = {id});
+                UPDATE "ConfirmationEmailJobs" SET "NextAttemptAtUtc" = "CreatedAtUtc" WHERE "UserId" = {id};
+                """, cancellation);
             Assert.True(await processor.ProcessNextAsync(TimeSpan.FromSeconds(90), cancellation));
             var messages = GetSender(scope).Messages;
             Assert.Equal(2, messages.Count);
