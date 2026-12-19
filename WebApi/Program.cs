@@ -12,6 +12,7 @@ using Serilog;
 using WebApi.Contracts.Users;
 using WebApi.Email;
 using WebApi.ExceptionHandling;
+using WebApi.Forwarding;
 using WebApi.Observability;
 using WebApi.RateLimiting;
 
@@ -25,6 +26,7 @@ try
     builder.Services.AddApplication();
     builder.Services.AddPersistence(builder.Configuration);
     builder.Services.AddConfirmationEmail(builder.Configuration, builder.Environment);
+    builder.Services.AddTrustedForwarding();
     builder.Services.AddUserRateLimiting();
     builder.Services.AddHostedService<PendingRegistrationCleanupWorker>();
     builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(45));
@@ -113,6 +115,7 @@ try
     });
 
     await using var app = builder.Build();
+    app.UseTrustedForwarding();
 
     if (app.Environment.IsDevelopment())
     {

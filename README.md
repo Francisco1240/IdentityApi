@@ -73,7 +73,30 @@ All three routes can return sanitized `application/problem+json` with `Cache-Con
 - **413** (`Request.BodyTooLarge`) for bodies over 16 KiB (16,384 bytes), including streamed bodies.
 - **429** (`Request.RateLimitExceeded`) when admission fails. IP rejections include `Retry-After` in whole seconds, using the full window if no estimate is available. Concurrency rejections omit the header.
 
-Limits are local to each process and reset on restart. IPv4-mapped IPv6 peers share the IPv4 quota. Missing peer addresses share one partition per route. The application uses `RemoteIpAddress` and does not parse client-supplied forwarding headers. Configure trusted proxies before deploying behind a load balancer or clients may share its quota. Monitor the ASP.NET Core rate limiting meter and tune limits under representative load.
+Limits are local to each process and reset on restart. IPv4-mapped IPv6 peers share the IPv4 quota. Missing peer addresses share one partition per route. The limiter reads only `Connection.RemoteIpAddress`. Behind a load balancer, clients may share the balancer's quota until trusted forwarding is configured. Monitor the ASP.NET Core rate limiting meter and tune limits under representative load.
+
+### Trusted reverse proxies
+
+Forwarding is disabled by default. Leave it disabled for direct Kestrel connections. For a single TLS-terminating proxy, replace the example address with the immediate peer Kestrel sees and set the public host for the deployment.
+
+```json
+{
+  "AllowedHosts": "identity.example.com",
+  "ForwardedHeaders": {
+    "Enabled": true,
+    "ForwardLimit": 1,
+    "KnownProxies": ["192.0.2.10"],
+    "KnownIPNetworks": []
+  }
+}
+```
+
+The equivalent environment settings include `ForwardedHeaders__Enabled=true` and `ForwardedHeaders__KnownProxies__0=192.0.2.10`. Leave `ASPNETCORE_FORWARDEDHEADERS_ENABLED` unset. Startup rejects that automatic mode because it can clear the framework's proxy restrictions. Restart all replicas after changing trust settings.
+
+- Prefer individual IPv4 or IPv6 addresses. Specify IPv4 in dotted decimal even for dual-mode sockets. For changing proxy addresses use `KnownIPNetworks` with dedicated CIDRs such as `2001:db8:1::/64`. Never trust a shared application subnet. Enabling forwarding requires at least one trusted address or network. Loopback has no implicit trust. Invalid addresses, wildcard peers, /0 networks and nonpositive hop limits fail startup.
+- Restrict backend access to the intended proxies. At the public edge strip incoming forwarding headers and set `X-Forwarded-For` and `X-Forwarded-Proto` from the actual connection. Preserve the validated public Host and original HTTPS scheme. Only these two forwarding headers are enabled. The native middleware runs before request logging, HTTPS redirection and rate limiting. A missing or unknown peer cannot supply the client IP or scheme.
+- Set `ForwardLimit` to the number of trusted hops represented in the headers. ASP.NET Core processes entries from right to left and stops at an untrusted hop. For two proxies that append entries, trust both and set the limit to 2. Check the actual chains before deployment.
+- Replace the default `AllowedHosts` wildcard in production with semicolon-separated host names without schemes or ports. Configure health probes to use an allowed Host and the correct scheme. Host filtering is independent of proxy trust. Verify that external HTTPS requests avoid redirect loops, distinct clients have separate quotas and health checks remain accessible during throttling.
 
 ### Phase 4.5 roadmap
 
@@ -362,11 +385,12 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 174 cases. Selected areas are listed below.
+The Docker-free suite has 198 cases. Selected areas are listed below.
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
 | Domain.UnitTests | 3 | Result contracts, defensive validation copies, Error equality |
+| Trusted forwarding | 24 | Startup validation, explicit trust, header spoofing, IPv4 and IPv6, hop limits, HTTPS, rate limiting and health checks |
 | User request limits | 13 | IP and endpoint isolation, concurrency, health independence, body limits, startup validation and rejection privacy |
 | Application.UnitTests | 8 | Scoped dispatch, validation, registration result preservation after commit and command privacy |
 | ResendEmailConfirmation handler | 6 | Validation, normalization of surrounding whitespace, scheduling errors, cancellation and command privacy |
