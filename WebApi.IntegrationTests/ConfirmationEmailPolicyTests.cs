@@ -13,6 +13,48 @@ namespace WebApi.IntegrationTests;
 
 public sealed class ConfirmationEmailPolicyTests
 {
+    [Fact]
+    public void RetryDelay_DoublesUntilCappedAndCountsTheInitialAttempt()
+    {
+        var policy = new ConfirmationEmailPolicyOptions { MaxAttemptsPerJob = short.MaxValue, JitterPercentage = 0 };
+        var failure = ConfirmationEmailDeliveryOutcome.ConnectionFailed;
+        Assert.Equal(TimeSpan.FromMinutes(1), ConfirmationEmailRetryPolicy.GetDelay(policy, failure, 1));
+        Assert.Equal(TimeSpan.FromMinutes(2), ConfirmationEmailRetryPolicy.GetDelay(policy, failure, 2));
+        Assert.Equal(TimeSpan.FromMinutes(4), ConfirmationEmailRetryPolicy.GetDelay(policy, failure, 3));
+        Assert.Equal(policy.MaxRetryDelay, ConfirmationEmailRetryPolicy.GetDelay(policy, failure, short.MaxValue - 1));
+        Assert.Null(ConfirmationEmailRetryPolicy.GetDelay(policy, failure, short.MaxValue));
+    }
+
+    [Fact]
+    public void RetryDelay_OnlyAuthorizedRetryableFailuresWithinBudget()
+    {
+        var policy = new ConfirmationEmailPolicyOptions();
+        foreach (var result in Enum.GetValues<ConfirmationEmailDeliveryOutcome>())
+        {
+            Assert.Null(ConfirmationEmailRetryPolicy.GetDelay(policy, result, 0));
+            Assert.Null(ConfirmationEmailRetryPolicy.GetDelay(policy, result, 3));
+            var delay = ConfirmationEmailRetryPolicy.GetDelay(policy, result, 1);
+            if (result is ConfirmationEmailDeliveryOutcome.TransientFailure or ConfirmationEmailDeliveryOutcome.ConnectionFailed)
+                Assert.InRange(delay!.Value, policy.RecipientCooldown, TimeSpan.FromSeconds(72));
+            else
+                Assert.Null(delay);
+        }
+    }
+
+    [Fact]
+    public void RetryJitter_RespectsExponentialWindowAndMaximum()
+    {
+        var policy = new ConfirmationEmailPolicyOptions { MaxAttemptsPerJob = 10 };
+        var failure = ConfirmationEmailDeliveryOutcome.TransientFailure;
+        for (var i = 0; i < 32; i++)
+        {
+            Assert.InRange(ConfirmationEmailRetryPolicy.GetDelay(policy, failure, 2)!.Value,
+                TimeSpan.FromSeconds(96), TimeSpan.FromSeconds(144));
+            Assert.InRange(ConfirmationEmailRetryPolicy.GetDelay(policy, failure, 9)!.Value,
+                TimeSpan.FromMinutes(12), policy.MaxRetryDelay);
+        }
+    }
+
     private static IHost BuildHost(string? key, string? setting = null, string? value = null)
     {
         var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });

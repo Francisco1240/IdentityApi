@@ -117,13 +117,140 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
             Assert.Single(sender.Messages);
             Assert.Empty(successor.Messages);
             Assert.True(await db.Database.SqlQuery<bool>($"""
-                SELECT (j."Status" = 0 AND j."AttemptCount" = 1 AND j."LockId" IS NULL
-                    AND j."LockedUntilUtc" IS NULL AND j."NextAttemptAtUtc" > now()
-                    AND a."Outcome" = 1 AND a."CompletedAtUtc" IS NOT NULL) AS "Value"
+                SELECT (j."Status" = 3 AND j."AttemptCount" = 1 AND j."LockId" IS NULL
+                    AND j."LockedUntilUtc" IS NULL AND j."FailureCode" = 'DeliveryUnknown'
+                    AND a."Outcome" = 0 AND a."CompletedAtUtc" IS NOT NULL) AS "Value"
                 FROM "ConfirmationEmailJobs" j JOIN "ConfirmationEmailAttempts" a ON a."JobId" = j."Id"
                 WHERE j."UserId" = {id}
                 """).SingleAsync(Token));
             Assert.False(await second.ProcessNextAsync(Lease, Token));
+        });
+    }
+
+    [Fact]
+    public async Task Retry_ReauthorizesAfterCooldownAndStopsAtTheLimit()
+    {
+        await WithJobAsync(async (db, id, processor, sender) =>
+        {
+            sender.OnSend = _ => Task.FromResult(Outcome.ConnectionFailed);
+            Assert.True(await processor.ProcessNextAsync(Lease, Token));
+            Assert.False(await processor.ProcessNextAsync(Lease, Token));
+            Assert.True(await db.Database.SqlQuery<bool>($"""
+                SELECT (j."Status" = 0 AND j."LockId" IS NULL AND j."CompletedAtUtc" IS NULL
+                    AND j."NextAttemptAtUtc" >= a."CompletedAtUtc" + interval '60 seconds'
+                    AND j."AttemptCount" = 1 AND a."Outcome" = 3) AS "Value"
+                FROM "ConfirmationEmailJobs" j JOIN "ConfirmationEmailAttempts" a ON a."JobId" = j."Id"
+                WHERE j."UserId" = {id}
+                """).SingleAsync(Token));
+
+            // A due retry still has to pass the recipient cooldown.
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE "ConfirmationEmailJobs" SET "NextAttemptAtUtc" = "CreatedAtUtc" WHERE "UserId" = {id}
+                """, Token);
+            Assert.True(await processor.ProcessNextAsync(Lease, Token));
+            Assert.False(await processor.ProcessNextAsync(Lease, Token));
+            Assert.Single(sender.Messages);
+
+            sender.OnSend = _ => Task.FromResult(Outcome.TransientFailure);
+            for (var i = 2; i <= 3; i++)
+            {
+                // Simulate a crash before authorization on a job with earlier attempts.
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE "ConfirmationEmailAttempts" SET "StartedAtUtc" = "StartedAtUtc" - interval '5 minutes',
+                        "CompletedAtUtc" = "CompletedAtUtc" - interval '5 minutes'
+                    WHERE "JobId" IN (SELECT "Id" FROM "ConfirmationEmailJobs" WHERE "UserId" = {id});
+                    UPDATE "ConfirmationEmailJobs" SET "NextAttemptAtUtc" = "CreatedAtUtc", "Status" = 1,
+                        "LockId" = gen_random_uuid(), "LockedUntilUtc" = now()
+                    WHERE "UserId" = {id} AND "Status" = 0
+                    """, Token);
+                Assert.True(await processor.ProcessNextAsync(Lease, Token));
+                Assert.Equal(i, sender.Messages.Count);
+            }
+            Assert.True(await db.Database.SqlQuery<bool>($"""
+                SELECT ("Status" = 3 AND "FailureCode" = 'TransientFailure' AND "AttemptCount" = 3
+                    AND (SELECT count(*) FROM "ConfirmationEmailAttempts" a
+                         WHERE a."JobId" = j."Id" AND a."CompletedAtUtc" IS NOT NULL) = 3) AS "Value"
+                FROM "ConfirmationEmailJobs" j WHERE "UserId" = {id}
+                """).SingleAsync(Token));
+            Assert.False(await processor.ProcessNextAsync(Lease, Token));
+        });
+    }
+
+    [Theory]
+    [InlineData(Outcome.AuthenticationFailed)]
+    [InlineData(Outcome.PermanentFailure)]
+    [InlineData(Outcome.DeliveryUnknown)]
+    public async Task TerminalFailure_NeverRetries(Outcome outcome)
+    {
+        await WithJobAsync(async (db, id, processor, sender) =>
+        {
+            sender.OnSend = _ => Task.FromResult(outcome);
+            Assert.True(await processor.ProcessNextAsync(Lease, Token));
+            Assert.True(await db.Database.SqlQuery<bool>($"""
+                SELECT (j."Status" = 3 AND j."FailureCode" = {outcome.ToString()} AND a."Outcome" = {(short)outcome}
+                    AND j."AttemptCount" = 1 AND a."CompletedAtUtc" IS NOT NULL) AS "Value"
+                FROM "ConfirmationEmailJobs" j JOIN "ConfirmationEmailAttempts" a ON a."JobId" = j."Id"
+                WHERE j."UserId" = {id}
+                """).SingleAsync(Token));
+            if (outcome == Outcome.DeliveryUnknown)
+            {
+                using var scope = fixture.Services.CreateScope();
+                var scheduler = scope.ServiceProvider.GetRequiredService<IConfirmationEmailScheduler>();
+                var email = Assert.Single(sender.Messages).Recipient;
+                foreach (var minutes in new[] { 2, 4 })
+                {
+                    await db.Database.ExecuteSqlInterpolatedAsync($"""
+                        UPDATE "ConfirmationEmailAttempts" SET "StartedAtUtc" = "StartedAtUtc" - {TimeSpan.FromMinutes(minutes)},
+                            "CompletedAtUtc" = "CompletedAtUtc" - {TimeSpan.FromMinutes(minutes)}
+                        WHERE "JobId" IN (SELECT "Id" FROM "ConfirmationEmailJobs" WHERE "UserId" = {id})
+                        """, Token);
+                    Assert.True((await scheduler.ScheduleResendAsync(email, Token)).IsSuccess);
+                    Assert.Equal(minutes == 2 ? 1 : 2, await db.Database.SqlQuery<int>($"""
+                        SELECT count(*)::int AS "Value" FROM "ConfirmationEmailJobs" WHERE "UserId" = {id}
+                        """).SingleAsync(Token));
+                }
+            }
+        });
+    }
+
+    [Fact]
+    public async Task ExpiredOwner_CannotCommitLateResultEvenBeforeRecovery()
+    {
+        await WithJobAsync(async (db, id, processor, sender) =>
+        {
+            sender.OnSend = async token =>
+            {
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE "ConfirmationEmailJobs" SET "LockedUntilUtc" = now() WHERE "UserId" = {id}
+                    """, token);
+                return Outcome.TransientFailure;
+            };
+            Assert.True(await processor.ProcessNextAsync(Lease, Token));
+            Assert.True(await db.Database.SqlQuery<bool>($"""
+                SELECT (j."Status" = 1 AND a."Outcome" IS NULL AND a."CompletedAtUtc" IS NULL) AS "Value"
+                FROM "ConfirmationEmailJobs" j JOIN "ConfirmationEmailAttempts" a ON a."Id" = j."LockId"
+                WHERE j."UserId" = {id}
+                """).SingleAsync(Token));
+            Assert.True(await processor.ProcessNextAsync(Lease, Token));
+            Assert.Equal((short)3, await StatusAsync(db, id));
+            Assert.Single(sender.Messages);
+        });
+    }
+
+    [Fact]
+    public async Task RetryBeyondRegistrationExpiry_CancelsJob()
+    {
+        await WithJobAsync(async (db, id, processor, sender) =>
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE "AspNetUsers" SET "RegistrationExpiresAtUtc" = now() + interval '30 seconds' WHERE "Id" = {id};
+                UPDATE "ConfirmationEmailJobs" SET "RegistrationExpiresAtUtc" =
+                    (SELECT "RegistrationExpiresAtUtc" FROM "AspNetUsers" WHERE "Id" = {id}) WHERE "UserId" = {id}
+                """, Token);
+            sender.OnSend = _ => Task.FromResult(Outcome.TransientFailure);
+            Assert.True(await processor.ProcessNextAsync(Lease, Token));
+            Assert.Single(sender.Messages);
+            Assert.Equal((short)4, await StatusAsync(db, id));
         });
     }
 

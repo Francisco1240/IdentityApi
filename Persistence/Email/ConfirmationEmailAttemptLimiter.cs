@@ -100,6 +100,7 @@ internal sealed class ConfirmationEmailAttemptLimiter(ApplicationDbContext db, R
             WITH claimed AS (
                 UPDATE "ConfirmationEmailJobs" j SET "AttemptCount" = j."AttemptCount" + 1
                 WHERE j."Id" = {jobId} AND j."LockId" = {lockId} AND j."Status" = 1
+                  AND j."AttemptCount" < {options.Value.MaxAttemptsPerJob}
                   AND j."LockedUntilUtc" > clock_timestamp() AND j."NextAttemptAtUtc" <= clock_timestamp()
                   AND j."RegistrationExpiresAtUtc" > clock_timestamp()
                   AND j."UserId" = {user.Id} AND j."RegistrationExpiresAtUtc" = {user.RegistrationExpiresAtUtc}

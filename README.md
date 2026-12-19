@@ -81,7 +81,7 @@ Limits are local to each process and reset on restart. IPv4-mapped IPv6 peers sh
 2. **4.5.2 — Secure activation** (implemented). Verify mailbox ownership before establishing the effective password. Prevent credential replacement through link reuse and define pending-account expiry before enabling sign-in.
 3. **4.5.3 — Transactional email scheduling** (producer implemented). Persist the registration and its activation job atomically. Deploy jointly with 4.5.4.
 4. **4.5.4 — Background delivery** (implemented). Each instance processes one job at a time using recoverable PostgreSQL reservations.
-5. **4.5.5 — Delivery safeguards.** Persistent attempt history, recipient cooldowns and shared SMTP budgets are active. Automatic retries, recovery changes, queue capacity and history cleanup remain pending.
+5. **4.5.5 — Delivery safeguards.** Persistent attempt history, recipient cooldowns, shared SMTP budgets, bounded retries and recovery of uncertain deliveries are active. Queue capacity and history cleanup remain pending.
 6. **4.5.6 — Deployment checks.** Verify trusted proxies, telemetry, load and residual timing differences.
 7. **4.5.7 — Recovery and release verification.** Exercise restarts and concurrency and document delivery guarantees.
 
@@ -111,7 +111,7 @@ The scoped EF Identity store and UserRegistrationService share one ApplicationDb
 
 `ConfirmationEmailJobs` stores Id, UserId, RegistrationExpiresAtUtc, CreatedAtUtc, AttemptCount, NextAttemptAtUtc, Status and optional CompletedAtUtc. Processing rows alone have a LockId and LockedUntilUtc. A failed job can carry a FailureCode from a closed list. It stores no email, credentials, stamps, tokens, links or message bodies. Status values are Pending (0), Processing (1), Sent (2), Failed (3) and Cancelled (4). Only terminal rows have a completion time. The partial unique index permits one active row (0 or 1) per user. Other indexes order pending work and user history. User deletion cascades to its jobs.
 
-### Attempt history and SMTP authorization (phases 4.5.5.1 and 4.5.5.2)
+### Attempt history, SMTP authorization and retries (through phase 4.5.5.3)
 
 The `AddConfirmationEmailAttempts` migration initializes old and new jobs with zero counted attempts and the creation time as the next attempt time. Existing job states and leases remain intact. Stop old writers before upgrading because inserts must now supply the next attempt time.
 
@@ -121,9 +121,11 @@ The `ConfirmationEmailPolicy` section in `WebApi/appsettings.json` supplies the 
 
 Registration and renewal stage the initial job at the earliest recipient availability. A resend during a cooldown or recipient quota returns the same empty 204 without scheduling another job. There is no recipient-specific Retry-After. The worker rechecks every limit before SMTP, including after lease recovery. When a window is full it releases the job to Pending at NextAttemptAtUtc without charging an attempt. A delay beyond registration expiry cancels the job.
 
-`ConfirmationEmailAttemptLimiter` locks the account and job in that order. A short READ COMMITTED transaction takes `pg_advisory_xact_lock(45455, 2)` before reading the latest history in a separate statement. PostgreSQL supplies the timestamps. The worker verifies the live lease, increments AttemptCount and inserts one attempt keyed by LockId before committing. Only a confirmed commit permits SMTP. Finalization records the outcome and updates the job in one statement, fencing the job update by lease. A superseded job cannot lose the history of its earlier attempt.
+`ConfirmationEmailAttemptLimiter` locks the account and job in that order. A short READ COMMITTED transaction takes `pg_advisory_xact_lock(45455, 2)` before reading the latest history in a separate statement. PostgreSQL supplies the timestamps. The worker verifies the live lease, increments AttemptCount and inserts one attempt keyed by LockId before committing. Only a confirmed commit permits SMTP. Finalization locks the job, records the attempt outcome and updates the job in one transaction. The final write checks LockId and the current database clock. Losing the lease rolls back the attempt update too.
 
-Stop consumers that predate authorization before starting this version. All replicas require the same policy and HMAC key. The current lease recovery rule still applies to unfinished attempts. Classifying those attempts after a crash and adding bounded SMTP retries are deferred to 4.5.5.3. There is no automatic retry of a recorded SMTP failure, queue capacity limit or history cleanup in 4.5.5.2.
+Stop older consumers before starting this version. All replicas require the same policy and HMAC key. Only authorized ConnectionFailed and TransientFailure outcomes can return a job to Pending. `MaxAttemptsPerJob` defaults to three including the initial attempt. Authentication failures, permanent rejections and exhausted jobs are terminal. Lookup failures before authorization consume no SMTP attempts and close the job to avoid unlimited retries.
+
+`ConfirmationEmailRetryPolicy` doubles `InitialRetryDelay` (one minute) after each retryable failure up to `MaxRetryDelay` (15 minutes). It samples uniformly within ±`JitterPercentage` (20%) of the capped delay, bounded by the recipient cooldown and maximum delay. PostgreSQL persists the resulting deadline in NextAttemptAtUtc. The consumer immediately moves on. Every retry needs a fresh reservation and authorization under all limits. A deadline at or beyond registration expiry cancels the job.
 
 The expiry snapshot identifies the registration generation at PostgreSQL timestamp precision. Activation clears the user's expiry. Renewal atomically cancels active jobs, clears their reservations and stages the replacement. A link already in transit can become obsolete. Activation still checks eligibility and the native Identity token.
 
@@ -138,7 +140,7 @@ The `IdentityApi.Activation` meter reports `identity.activation.scheduling` with
 
 ## Confirmation email delivery
 
-Each `ConfirmationEmailWorker` runs a sequential loop. Every iteration creates a DI scope. `ConfirmationEmailJobProcessor` claims one due Pending or expired Processing row using a single PostgreSQL statement with `FOR UPDATE SKIP LOCKED` and `UPDATE ... RETURNING`, ordered by NextAttemptAtUtc, creation time and ID. Each claim assigns a new random LockId and a database-clock deadline. Completion or release requires the same job ID, Processing status and unexpired LockId. A stale worker cannot overwrite another reservation. No database transaction spans SMTP.
+Each `ConfirmationEmailWorker` runs a sequential loop. Every iteration creates a DI scope. `ConfirmationEmailJobProcessor` claims one due Pending or expired Processing row in a short PostgreSQL transaction using `FOR UPDATE SKIP LOCKED` and `UPDATE ... RETURNING`, ordered by NextAttemptAtUtc, creation time and ID. Each claim assigns a new random LockId and a database-clock deadline. Completion or release requires the same job ID, Processing status and unexpired LockId. A stale worker cannot overwrite another reservation. No database transaction spans SMTP.
 
 The scoped `IConfirmationEmailDelivery` checks ownership, the persisted address, matching unexpired registration generation, unconfirmed email and absence of a password before generating the native Identity token. It checks eligibility, address and security stamp again before handing the Base64Url code to MailKit. Ineligible work becomes Cancelled. Tokens and links exist only in memory during processing. Replicas must share the protected Data Protection key ring and application name.
 
@@ -152,7 +154,7 @@ Worker settings are validated at startup.
 
 Each claim and completion has its own 5-second cancellation budget. Lookup, token generation and SMTP share 30 seconds, with the SMTP timeout nested inside. The minimum lease includes a 10-second margin. Cancellation is cooperative. The native token generator is synchronous from the caller's cancellation perspective. Shutdown stops new claims, releases unstarted work to Pending and lets an in-flight transport finish within the remaining budget. Completion uses a fresh token independent of shutdown. The host shutdown budget is 45 seconds.
 
-**Duplicate delivery risk.** Sent means SMTP accepted the message. A failed QUIT preserves acceptance. If the final reply is lost during submission, the worker records Failed with DeliveryUnknown. It does not automatically resubmit a recorded failure. A crash or failed completion write after SMTP acceptance can leave Processing behind. An expired reservation can then be reclaimed and send a duplicate. LockId protects database state only. SMTP delivery is not exactly once.
+**Uncertain delivery.** Sent means SMTP accepted the message. A failed QUIT preserves acceptance. A lost final reply closes the job as Failed with DeliveryUnknown. During recovery the worker checks the expired LockId against the attempt history. Without authorization it can resume processing. With authorization it atomically closes the unfinished attempt and job as DeliveryUnknown, even if the crash happened before submission. Neither case of uncertain delivery triggers automatic resubmission. An explicit resend is subject to `UnknownDeliveryCooldown` (five minutes from completion or recovery) and the usual quotas. An earlier message may still arrive, so duplicates remain possible.
 
 The `IdentityApi.Activation` meter also publishes `identity.activation.jobs` (reservation, recovery, lost ownership and outcomes) and `identity.activation.processing` (seconds). Inspect failed jobs and unknown outcomes before manual intervention. Keep addresses, job and user IDs, lock values, tokens, raw replies and exception details out of telemetry. SMTP availability does not gate health checks.
 
@@ -307,7 +309,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 140 cases:
+The Docker-free suite has 166 cases. Selected areas are listed below.
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
@@ -328,6 +330,7 @@ The Docker-free suite has 140 cases:
 | ActivateAccount command and service | 22 | Input validation, safe serialization, Mediator dispatch, expiry, password retry, replay prevention, conflicts and failed write cleanup |
 | Confirmation email transport | 13 | Startup validation, loopback SMTP, MIME links, SMTPUTF8, TLS enforcement, rejection privacy, timeout, cancellation and input safety |
 | Confirmation email delivery | 2 | Scoped registration, empty identifiers, cancellation before lookup and sanitized store failure |
+| Confirmation email retry policy | 3 | Retryable outcomes, attempt limit, exponential backoff, jitter and delay bounds |
 | Registration adapter | 14 | Safe error translation, multiple errors and precedence, joint job staging, failed insert cleanup, unrelated exception propagation, response shape and cancellation |
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
