@@ -124,8 +124,13 @@ public sealed class ConfirmationEmailPolicyTests
     [InlineData("GlobalHourlyLimit", "29")]
     [InlineData("GlobalDailyLimit", "299")]
     [InlineData("MaxActiveJobs", "0")]
+    [InlineData("CompletedJobRetentionDays", "0")]
+    [InlineData("FailedJobRetentionDays", "0")]
+    [InlineData("CompletedJobRetentionDays", "2147483647")]
+    [InlineData("AttemptRetentionHours", "2147483647")]
     [InlineData("AttemptRetentionHours", "24")]
     [InlineData("CleanupInterval", "00:00:00")]
+    [InlineData("CleanupInterval", "50.00:00:00")]
     [InlineData("CleanupBatchSize", "0")]
     public async Task InvalidPolicy_PreventsStartup(string setting, string value)
     {

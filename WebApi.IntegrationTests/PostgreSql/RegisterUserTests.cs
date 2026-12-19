@@ -141,18 +141,20 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
     public async Task ConcurrentCommands_ReturnOneSuccessAndOneConflict()
     {
         var email = $"register-{Guid.NewGuid():N}@example.test";
-        var gate = new RegistrationGate();
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var arrivals = 0;
 
         async Task<Result<RegisterUserResponse>> RegisterAsync()
         {
             using var scope = fixture.Services.CreateScope();
-            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
             var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var role = new ApplicationRole { Name = $"tracked-{Guid.NewGuid():N}" };
             context.Roles.Add(role);
             await context.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-            users.UserValidators.Add(gate);
+            // Race at admission. Identity validation now runs inside the global producer lock.
+            if (Interlocked.Increment(ref arrivals) == 2) ready.SetResult();
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(15), TestContext.Current.CancellationToken);
             var result = await scope.ServiceProvider.GetRequiredService<ISender>()
                 .Send(new RegisterUserCommand(email), TestContext.Current.CancellationToken);
 
@@ -160,7 +162,13 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
             {
                 Assert.Empty(GetSender(scope).Messages);
                 // Clearing the entire tracker would lose this unrelated role.
-                Assert.Empty(context.ChangeTracker.Entries<ApplicationUser>());
+                // Identity may track the existing account after detecting the duplicate.
+                Assert.All(context.ChangeTracker.Entries<ApplicationUser>(), entry =>
+                {
+                    Assert.Equal(EntityState.Unchanged, entry.State);
+                    Assert.Equal(email, entry.Entity.Email);
+                });
+                Assert.False(context.ChangeTracker.HasChanges());
                 Assert.Equal(EntityState.Unchanged, context.Entry(role).State);
                 role.Name += "-updated";
                 Assert.Equal(1, await context.SaveChangesAsync(TestContext.Current.CancellationToken));
@@ -272,15 +280,4 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
         }
     }
 
-    private sealed class RegistrationGate : IUserValidator<ApplicationUser>
-    {
-        private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private int _arrivals;
-        public async Task<IdentityResult> ValidateAsync(UserManager<ApplicationUser> manager, ApplicationUser user)
-        {
-            if (Interlocked.Increment(ref _arrivals) == 2) _ready.TrySetResult();
-            await _ready.Task.WaitAsync(TimeSpan.FromSeconds(15), TestContext.Current.CancellationToken);
-            return IdentityResult.Success;
-        }
-    }
 }

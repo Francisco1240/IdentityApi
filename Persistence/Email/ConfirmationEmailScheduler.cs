@@ -9,7 +9,7 @@ using Npgsql;
 namespace Persistence.Email;
 
 internal sealed class ConfirmationEmailScheduler(ApplicationDbContext db, UserManager<ApplicationUser> users,
-    IRecipientAvailability availability) : IConfirmationEmailScheduler
+    IRecipientAvailability availability, IConfirmationEmailAdmission admission) : IConfirmationEmailScheduler
 {
     private static readonly Meter Meter = new("IdentityApi.Activation");
     private static readonly Counter<long> Requests = Meter.CreateCounter<long>("identity.activation.scheduling");
@@ -33,8 +33,13 @@ internal sealed class ConfirmationEmailScheduler(ApplicationDbContext db, UserMa
         var normalized = users.NormalizeEmail(email);
         try
         {
+            await using var transaction = await admission.TryBeginAsync(cancellationToken);
+            if (transaction is null)
+            {
+                Record("resend", "full");
+                return Result.Failure(ConfirmationEmailErrors.SchedulingUnavailable);
+            }
             // Serialize with authorization for this account. Read the history after the lock wait.
-            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 SELECT 1 FROM "AspNetUsers" WHERE "NormalizedEmail" = {normalized} FOR UPDATE
                 """, cancellationToken);

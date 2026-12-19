@@ -4,6 +4,7 @@ using Application.Users.RegisterUser;
 using Domain.Shared;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -18,7 +19,7 @@ namespace WebApi.IntegrationTests;
 public sealed class UserRegistrationServiceTests
 {
     private static ServiceProvider CreateProvider(IdentityResult result, Exception? exception = null,
-        DateTimeOffset? blockedUntil = null)
+        DateTimeOffset? blockedUntil = null, bool full = false)
     {
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
@@ -28,6 +29,7 @@ public sealed class UserRegistrationServiceTests
         var services = new ServiceCollection().AddLogging().AddPersistence(configuration);
         services.AddScoped<IConfirmationEmailSender, RecordingEmailSender>();
         services.AddScoped<IRecipientAvailability>(_ => new RecipientAvailability(blockedUntil));
+        services.AddScoped<IConfirmationEmailAdmission>(_ => new Admission(full));
         services.AddScoped<UserManager<ApplicationUser>>(provider => new ControlledUserManager(provider, result, exception));
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
     }
@@ -164,6 +166,33 @@ public sealed class UserRegistrationServiceTests
         Assert.True(manager.MatchingJobStaged);
         Assert.Equal(next, manager.NextAttemptAtUtc);
         Assert.Empty(Assert.IsType<RecordingEmailSender>(services.GetRequiredService<IConfirmationEmailSender>()).Messages);
+    }
+
+    [Fact]
+    public async Task FullQueue_RejectsBeforeIdentityOrStaging()
+    {
+        using var provider = CreateProvider(IdentityResult.Success, full: true);
+        using var scope = provider.CreateScope();
+        var services = scope.ServiceProvider;
+        var result = await services.GetRequiredService<IUserRegistrationService>()
+            .RegisterAsync("user@example.test", TestContext.Current.CancellationToken);
+        Assert.Equal(ConfirmationEmailErrors.SchedulingUnavailable, result.Error);
+        Assert.Null(Assert.IsType<ControlledUserManager>(services.GetRequiredService<UserManager<ApplicationUser>>()).Created);
+        Assert.Empty(services.GetRequiredService<ApplicationDbContext>().ChangeTracker.Entries());
+    }
+
+    private sealed class Admission(bool full) : IConfirmationEmailAdmission, IDbContextTransaction
+    {
+        public Task<IDbContextTransaction?> TryBeginAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<IDbContextTransaction?>(full ? null : this);
+
+        public Guid TransactionId { get; } = Guid.NewGuid();
+        public Task CommitAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public void Dispose() { }
+        public void Commit() => throw new NotSupportedException();
+        public void Rollback() => throw new NotSupportedException();
+        public Task RollbackAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 
     private sealed class RecipientAvailability(DateTimeOffset? blockedUntil) : IRecipientAvailability

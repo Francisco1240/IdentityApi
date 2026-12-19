@@ -44,6 +44,9 @@ public sealed class ConfirmationEmailPolicyOptions
         }
     }
 
+    // Keep retention cutoffs representable even when calculated from the Unix epoch.
+    private static readonly int MaxRetentionDays = DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
+
     internal bool IsValid() =>
         MaxAttemptsPerJob is >= 1 and <= short.MaxValue &&
         JitterPercentage is >= 0 and <= 100 &&
@@ -51,7 +54,9 @@ public sealed class ConfirmationEmailPolicyOptions
         InitialRetryDelay >= RecipientCooldown && MaxRetryDelay >= InitialRetryDelay &&
         RecipientHourlyLimit > 0 && RecipientDailyLimit >= RecipientHourlyLimit &&
         GlobalMinuteLimit > 0 && GlobalHourlyLimit >= GlobalMinuteLimit && GlobalDailyLimit >= GlobalHourlyLimit &&
-        MaxActiveJobs > 0 && CompletedJobRetentionDays > 0 && FailedJobRetentionDays > 0 &&
-        AttemptRetentionHours > 24 && AttemptRetentionHours > UnknownDeliveryCooldown.TotalHours &&
-        CleanupBatchSize > 0 && CleanupInterval > TimeSpan.Zero;
+        MaxActiveJobs > 0 && CompletedJobRetentionDays > 0 && CompletedJobRetentionDays <= MaxRetentionDays &&
+        FailedJobRetentionDays > 0 && FailedJobRetentionDays <= MaxRetentionDays &&
+        AttemptRetentionHours > 24 && AttemptRetentionHours <= MaxRetentionDays * 24 &&
+        AttemptRetentionHours > UnknownDeliveryCooldown.TotalHours &&
+        CleanupBatchSize > 0 && CleanupInterval.TotalMilliseconds is >= 1 and <= uint.MaxValue - 1;
 }

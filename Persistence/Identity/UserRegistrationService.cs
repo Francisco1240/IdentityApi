@@ -5,13 +5,15 @@ using Application.Users.RegisterUser;
 using Domain.Shared;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
 using Npgsql;
 
 namespace Persistence.Identity;
 
 internal sealed class UserRegistrationService(UserManager<ApplicationUser> users, ApplicationDbContext context,
-    TimeProvider clock, IOptions<RegistrationOptions> settings, IRecipientAvailability availability)
+    TimeProvider clock, IOptions<RegistrationOptions> settings, IRecipientAvailability availability,
+    IConfirmationEmailAdmission admission)
     : IUserRegistrationService
 {
     public async Task<Result<RegisterUserResponse>> RegisterAsync(
@@ -21,7 +23,13 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            return await CreateOrRenewAsync(email, cancellationToken);
+            await using var transaction = await admission.TryBeginAsync(cancellationToken);
+            if (transaction is null)
+            {
+                ConfirmationEmailScheduler.Record("register", "full");
+                return Result.Failure<RegisterUserResponse>(ConfirmationEmailErrors.SchedulingUnavailable);
+            }
+            return await CreateOrRenewAsync(email, transaction, cancellationToken);
         }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested)
         {
@@ -32,7 +40,8 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
         }
     }
 
-    private async Task<Result<RegisterUserResponse>> CreateOrRenewAsync(string email, CancellationToken cancellationToken)
+    private async Task<Result<RegisterUserResponse>> CreateOrRenewAsync(string email,
+        IDbContextTransaction transaction, CancellationToken cancellationToken)
     {
         var blockedUntil = await availability.BlockedUntilAsync(email, cancellationToken);
         var now = clock.GetUtcNow();
@@ -64,6 +73,7 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
 
         if (result.Succeeded)
         {
+            await transaction.CommitAsync(cancellationToken);
             ConfirmationEmailScheduler.Record("register", "scheduled");
             return Result.Success(new RegisterUserResponse(user.Id));
         }
@@ -80,7 +90,6 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
 
         // Identity's optimistic update locks this user before touching its jobs. Resend
         // follows the same lock order. A failed insert rolls back the stamp and expiry too.
-        await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
         var committed = false;
         ConfirmationEmailJob? replacement = null;
         try

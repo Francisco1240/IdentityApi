@@ -24,7 +24,8 @@ namespace WebApi.Controllers;
 public sealed class UsersController(ISender sender) : ApiController(sender)
 {
     [HttpPost("register")]
-    [ProducesResponseType<ProblemDetails>(StatusCodes.Status503ServiceUnavailable, "application/problem+json")]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status503ServiceUnavailable, "application/problem+json",
+        Description = "Scheduling is temporarily unavailable or the activation queue is full.")]
     [EnableRateLimiting(nameof(UserRequestLimits.Register))]
     [EndpointSummary("Register a user")]
     [EndpointDescription("Valid requests for new and existing accounts return 204. This does not guarantee email delivery.")]
@@ -56,7 +57,8 @@ public sealed class UsersController(ISender sender) : ApiController(sender)
     }
 
     [HttpPost("resend-confirmation")]
-    [ProducesResponseType<ProblemDetails>(StatusCodes.Status503ServiceUnavailable, "application/problem+json")]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status503ServiceUnavailable, "application/problem+json",
+        Description = "Scheduling is temporarily unavailable or the activation queue is full.")]
     [EnableRateLimiting(nameof(UserRequestLimits.ResendConfirmation))]
     [EndpointSummary("Request another activation email")]
     [EndpointDescription("Returns 204 for scheduled, already pending and ineligible requests. Delivery is asynchronous.")]

@@ -44,6 +44,8 @@ namespace Persistence
                 .ValidateOnStart();
             services.AddScoped<RecipientKeyGenerator>();
             services.AddScoped<ConfirmationEmailAttemptLimiter>();
+            services.AddScoped<IConfirmationEmailAdmission, ConfirmationEmailAdmission>();
+            services.AddScoped<ConfirmationEmailCleanup>();
             services.AddScoped<IRecipientAvailability>(provider => provider.GetRequiredService<ConfirmationEmailAttemptLimiter>());
             services.AddOptions<RegistrationOptions>().Bind(configuration.GetSection("Registration"))
                 .Validate(o => o.LifetimeDays is >= 1 and <= 365 && o.CleanupIntervalHours is >= 1 and <= 168 &&

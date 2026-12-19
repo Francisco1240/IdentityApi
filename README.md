@@ -52,7 +52,7 @@ Send only `{"email":"person@example.test"}` as JSON over HTTPS. Unknown members,
 | 400 | Invalid JSON or input. Application validation preserves the ordered error list. |
 | 415 | Unsupported content type. |
 | 500 | Unexpected failure or `Registration.Failed`. The client receives generic ProblemDetails. |
-| 503 | Temporary storage failure during scheduling. The response contains only sanitized ProblemDetails. |
+| 503 | Scheduling unavailable or queue full. Both conditions return the same sanitized ProblemDetails. |
 
 Responses use `Cache-Control: no-store`. The controller maps `Registration.AccountAlreadyExists` to the same 204 as success. Keep access restricted while timing and delivery protections are pending.
 
@@ -81,7 +81,7 @@ Limits are local to each process and reset on restart. IPv4-mapped IPv6 peers sh
 2. **4.5.2 — Secure activation** (implemented). Verify mailbox ownership before establishing the effective password. Prevent credential replacement through link reuse and define pending-account expiry before enabling sign-in.
 3. **4.5.3 — Transactional email scheduling** (producer implemented). Persist the registration and its activation job atomically. Deploy jointly with 4.5.4.
 4. **4.5.4 — Background delivery** (implemented). Each instance processes one job at a time using recoverable PostgreSQL reservations.
-5. **4.5.5 — Delivery safeguards.** Persistent attempt history, recipient cooldowns, shared SMTP budgets, bounded retries and recovery of uncertain deliveries are active. Queue capacity and history cleanup remain pending.
+5. **4.5.5 — Delivery safeguards.** Persistent attempt history, recipient cooldowns, shared SMTP budgets, bounded retries, recovery of uncertain deliveries, global queue capacity and retention are active.
 6. **4.5.6 — Deployment checks.** Verify trusted proxies, telemetry, load and residual timing differences.
 7. **4.5.7 — Recovery and release verification.** Exercise restarts and concurrency and document delivery guarantees.
 
@@ -111,7 +111,23 @@ The scoped EF Identity store and UserRegistrationService share one ApplicationDb
 
 `ConfirmationEmailJobs` stores Id, UserId, RegistrationExpiresAtUtc, CreatedAtUtc, AttemptCount, NextAttemptAtUtc, Status and optional CompletedAtUtc. Processing rows alone have a LockId and LockedUntilUtc. A failed job can carry a FailureCode from a closed list. It stores no email, credentials, stamps, tokens, links or message bodies. Status values are Pending (0), Processing (1), Sent (2), Failed (3) and Cancelled (4). Only terminal rows have a completion time. The partial unique index permits one active row (0 or 1) per user. Other indexes order pending work and user history. User deletion cascades to its jobs.
 
-### Attempt history, SMTP authorization and retries (through phase 4.5.5.3)
+### Capacity and retention (phase 4.5.5.4)
+
+All producers must run the same admission logic and share the same `ConfirmationEmailPolicy`. Registration, renewal and resend take PostgreSQL transaction lock `pg_advisory_xact_lock(45455, 4)` before looking up an account. A separate READ COMMITTED statement checks whether the number of active jobs has reached `MaxActiveJobs` using the existing partial index. The lock spans the Identity and job writes on the same context. Preregistration cleanup takes this lock per batch to see any resend committed at expiry. Consumers use a separate authorization lock and can drain the queue during saturation.
+
+The default limit is 5,000 Pending and Processing jobs combined, including deferred retries and expired reservations awaiting recovery. At capacity, both producer endpoints return the same 503 with `ConfirmationEmail.SchedulingUnavailable` and `Cache-Control: no-store`, even for duplicates and ineligible recipients. Activation and health checks bypass admission. Lowering the limit stops admission until existing work falls below it.
+
+Each instance runs `ConfirmationEmailCleanupWorker` after every `CleanupInterval` (one hour). Each delete locks up to `CleanupBatchSize` rows (500 by default) with `FOR UPDATE SKIP LOCKED`. Full batches trigger another pass. Locked rows are eligible again at the next pass. Failed runs log a fixed diagnostic and retry on the next tick.
+
+| Setting | Default | Rows eligible for deletion |
+|---|---|---|
+| `CompletedJobRetentionDays` | 7 days | Sent and Cancelled jobs after completion |
+| `FailedJobRetentionDays` | 14 days | Failed jobs, including uncertain delivery |
+| `AttemptRetentionHours` | 48 hours | Resolved attempts after completion, independently of user and job deletion |
+
+Attempt retention must exceed both 24 hours and the unknown-delivery cooldown. Unresolved attempts remain in history. Preregistration cleanup skips accounts with Pending or Processing jobs to avoid cascading deletion during delivery. Deleting an eligible expired account can still remove terminal jobs before their retention deadline.
+
+### Attempt history, SMTP authorization and retries
 
 The `AddConfirmationEmailAttempts` migration initializes old and new jobs with zero counted attempts and the creation time as the next attempt time. Existing job states and leases remain intact. Stop old writers before upgrading because inserts must now supply the next attempt time.
 
@@ -309,7 +325,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 166 cases. Selected areas are listed below.
+The Docker-free suite has 172 cases. Selected areas are listed below.
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
@@ -331,7 +347,7 @@ The Docker-free suite has 166 cases. Selected areas are listed below.
 | Confirmation email transport | 13 | Startup validation, loopback SMTP, MIME links, SMTPUTF8, TLS enforcement, rejection privacy, timeout, cancellation and input safety |
 | Confirmation email delivery | 2 | Scoped registration, empty identifiers, cancellation before lookup and sanitized store failure |
 | Confirmation email retry policy | 3 | Retryable outcomes, attempt limit, exponential backoff, jitter and delay bounds |
-| Registration adapter | 14 | Safe error translation, multiple errors and precedence, joint job staging, failed insert cleanup, unrelated exception propagation, response shape and cancellation |
+| Registration adapter | 15 | Full queue rejection before Identity, safe error translation, multiple errors and precedence, joint job staging, failed insert cleanup, unrelated exception propagation, response shape and cancellation |
 
 The sample-domain tests were removed because their behavior no longer exists. InfrastructureController lives exclusively in WebApi.IntegrationTests and is registered only by the test factories. It exercises the real ApiController and exception middleware without production test endpoints, repositories or fake entities. ApiFactory runs in Production with a dummy database connection, a health-check double and OTLP disabled. It retains the DbContext registration so Identity stores can resolve, but these tests never open its connection.
 
@@ -415,7 +431,7 @@ The PostgreSQL regression test forces an activation write to fail and checks rol
 
 **Email delivery.** Mailpit is for development only. Before deployment, verify the sending domain and test the chosen provider's TLS certificate chain, SMTPUTF8 support, delivery and bounce handling. SMTP acceptance alone cannot guarantee inbox delivery. A timeout after submitting a message can leave delivery uncertain. Retrying blindly can send duplicates.
 
-Registration and resend persist work without waiting for SMTP. Recipient and shared budgets count durable SMTP authorizations. Monitor queue size and attempt history until capacity and retention controls are deployed.
+Registration and resend persist work without waiting for SMTP. Recipient and shared budgets count durable SMTP authorizations. Monitor queue saturation, cleanup failures and unresolved attempts.
 
 **Account enumeration and abuse.** IP and concurrency limits reduce request volume. Database lookups and writes can still produce timing differences. Measure those differences before exposure and enforce recipient cooldowns and delivery quotas without logging addresses.
 
