@@ -171,6 +171,7 @@ public sealed class UserRegistrationServiceTests
     [Fact]
     public async Task FullQueue_RejectsBeforeIdentityOrStaging()
     {
+        using var metrics = new ActivationMeasurements();
         using var provider = CreateProvider(IdentityResult.Success, full: true);
         using var scope = provider.CreateScope();
         var services = scope.ServiceProvider;
@@ -179,6 +180,8 @@ public sealed class UserRegistrationServiceTests
         Assert.Equal(ConfirmationEmailErrors.SchedulingUnavailable, result.Error);
         Assert.Null(Assert.IsType<ControlledUserManager>(services.GetRequiredService<UserManager<ApplicationUser>>()).Created);
         Assert.Empty(services.GetRequiredService<ApplicationDbContext>().ChangeTracker.Entries());
+        Assert.Equal(1, metrics.Sum("scheduling", "operation=register,outcome=full"));
+        Assert.Equal(0, metrics.Sum("attempts"));
     }
 
     private sealed class Admission(bool full) : IConfirmationEmailAdmission, IDbContextTransaction
@@ -197,8 +200,8 @@ public sealed class UserRegistrationServiceTests
 
     private sealed class RecipientAvailability(DateTimeOffset? blockedUntil) : IRecipientAvailability
     {
-        public Task<DateTimeOffset?> BlockedUntilAsync(string email, CancellationToken cancellationToken) =>
-            Task.FromResult(blockedUntil);
+        public Task<EmailRestriction?> RestrictionAsync(string email, CancellationToken cancellationToken) =>
+            Task.FromResult(blockedUntil is { } until ? new EmailRestriction(until, false) : null);
     }
 
     private sealed class ControlledUserManager(IServiceProvider provider, IdentityResult result, Exception? exception)

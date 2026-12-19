@@ -43,7 +43,7 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
     private async Task<Result<RegisterUserResponse>> CreateOrRenewAsync(string email,
         IDbContextTransaction transaction, CancellationToken cancellationToken)
     {
-        var blockedUntil = await availability.BlockedUntilAsync(email, cancellationToken);
+        var blockedUntil = (await availability.RestrictionAsync(email, cancellationToken))?.Until;
         var now = clock.GetUtcNow();
         var user = new ApplicationUser
         {
@@ -109,7 +109,7 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
                     .SetProperty(j => j.LockedUntilUtc, (DateTimeOffset?)null)
                     .SetProperty(j => j.CompletedAtUtc, now), cancellationToken);
 
-            blockedUntil = await availability.BlockedUntilAsync(existing.Email!, cancellationToken);
+            blockedUntil = (await availability.RestrictionAsync(existing.Email!, cancellationToken))?.Until;
             replacement = StageJob(existing, now, blockedUntil);
             await context.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);

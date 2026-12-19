@@ -54,6 +54,7 @@ public sealed class ConfirmationEmailTests
     [InlineData(true, "Smtp:Username", "missing-password")]
     [InlineData(true, "ConfirmationEmailWorker:PollingInterval", "00:00:00")]
     [InlineData(true, "ConfirmationEmailWorker:LeaseDuration", "00:00:40")]
+    [InlineData(true, "ConfirmationEmailWorker:LeaseDuration", "00:10:01")]
     [InlineData(true, "ConfirmationEmailWorker:ErrorDelay", "00:00:00")]
     [InlineData(true, "Smtp:Timeout", "00:00:31")]
     [InlineData(false, "Smtp:Host", "external.example.test")]

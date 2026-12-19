@@ -11,5 +11,6 @@ public sealed class ConfirmationEmailWorkerOptions
     public bool IsValid() =>
         PollingInterval >= TimeSpan.FromSeconds(1) && PollingInterval <= TimeSpan.FromMinutes(1) &&
         ErrorDelay >= TimeSpan.FromSeconds(1) && ErrorDelay <= TimeSpan.FromMinutes(5) &&
-        LeaseDuration >= ConfirmationEmailJobProcessor.MinimumLease && LeaseDuration <= TimeSpan.FromMinutes(10);
+        LeaseDuration >= ConfirmationEmailJobProcessor.MinimumLease &&
+        LeaseDuration <= ConfirmationEmailJobProcessor.MaximumLease;
 }

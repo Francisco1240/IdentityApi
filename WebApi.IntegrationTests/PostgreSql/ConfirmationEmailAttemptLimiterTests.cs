@@ -90,19 +90,34 @@ public sealed class ConfirmationEmailAttemptLimiterTests(PostgreSqlFixture fixtu
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO "ConfirmationEmailAttempts" ("Id","JobId","RecipientKey","StartedAtUtc","CompletedAtUtc","Outcome")
                 SELECT gen_random_uuid(),gen_random_uuid(),{key},{start},
-                    CASE WHEN {count} = 1 THEN {start} ELSE NULL END,
-                    CASE WHEN {count} = 1 THEN 0 ELSE NULL END
+                    CASE WHEN {count} < 10 THEN {start} END,
+                    CASE WHEN {count} = 1 THEN 0 WHEN {count} = 5 THEN 1 END
                 FROM generate_series(1,{count})
                 """, Token);
-            Assert.Equal(start.AddMinutes(ageMinutes + delayMinutes),
-                await availability.BlockedUntilAsync(email.ToUpperInvariant(), Token));
+            var restriction = await availability.RestrictionAsync(email.ToUpperInvariant(), Token);
+            Assert.NotNull(restriction);
+            Assert.Equal(start.AddMinutes(ageMinutes + delayMinutes), restriction.Until);
+            Assert.Equal(count > 1, restriction.Quota);
+            if (count == 10)
+            {
+                // The daily quota survives recovery, including the original rolling deadline.
+                var cleanup = scope.ServiceProvider.GetRequiredService<ConfirmationEmailCleanup>();
+                Assert.Equal(count, await cleanup.ResolveAbandonedAttemptsAsync(Token));
+                Assert.Equal(restriction, await availability.RestrictionAsync(email, Token));
+            }
+            using var metrics = new ActivationMeasurements();
+            var scheduler = scope.ServiceProvider.GetRequiredService<IConfirmationEmailScheduler>();
+            Assert.True((await scheduler.ScheduleResendAsync(email, Token)).IsSuccess);
+            var reason = count > 1 ? "suppressed_quota" : "suppressed_cooldown";
+            Assert.Equal(1, metrics.Sum("scheduling", $"operation=resend,outcome={reason}"));
+            Assert.Equal(0, metrics.Sum("attempts"));
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 UPDATE "ConfirmationEmailAttempts"
                 SET "StartedAtUtc" = "StartedAtUtc" - interval '25 hours',
                     "CompletedAtUtc" = "CompletedAtUtc" - interval '25 hours'
                 WHERE "RecipientKey" = {key}
                 """, Token);
-            Assert.Null(await availability.BlockedUntilAsync(email, Token));
+            Assert.Null(await availability.RestrictionAsync(email, Token));
         }
         finally
         {

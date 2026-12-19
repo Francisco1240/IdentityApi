@@ -24,6 +24,8 @@ public sealed class ConfirmationEmailPolicyOptions
     public int CleanupBatchSize { get; init; } = 500;
     public TimeSpan CleanupInterval { get; init; } = TimeSpan.FromHours(1);
 
+    internal TimeSpan RecoveryWindow => ConfirmationEmailJobProcessor.MaximumLease + CleanupInterval;
+
     [JsonIgnore, DebuggerBrowsable(DebuggerBrowsableState.Never)]
     public string RecipientHashKey { get; init; } = string.Empty;
 

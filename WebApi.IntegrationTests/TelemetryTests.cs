@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using OpenTelemetry;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
+using Persistence.Email;
 
 namespace WebApi.IntegrationTests;
 
@@ -113,18 +114,32 @@ public sealed class TelemetryTests
         using var response = await client.GetAsync("/health/live", TestContext.Current.CancellationToken);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        ConfirmationEmailMetrics.CleanupFinished(TimeSpan.FromMilliseconds(30), succeeded: true);
+        ConfirmationEmailMetrics.CleanupFinished(TimeSpan.FromMilliseconds(50), succeeded: false);
         Assert.True(factory.Services.GetRequiredService<MeterProvider>().ForceFlush(5000));
         Assert.Contains("http.server.request.duration", capture.Names);
         Assert.Contains("dotnet.process.memory.working_set", capture.Names);
+        Assert.Contains("identity.activation.cleanup.duration", capture.Names);
+        Assert.Contains("success", capture.CleanupOutcomes);
+        Assert.Contains("failed", capture.CleanupOutcomes);
     }
 
     private sealed class CaptureMetricNames : BaseExporter<Metric>
     {
         public ConcurrentBag<string> Names { get; } = [];
+        public ConcurrentBag<string> CleanupOutcomes { get; } = [];
         public override ExportResult Export(in Batch<Metric> batch)
         {
             foreach (var metric in batch)
+            {
                 Names.Add(metric.Name);
+                if (metric.Name != "identity.activation.cleanup.duration" || metric.Unit != "s")
+                    continue;
+                foreach (ref readonly var point in metric.GetMetricPoints())
+                    foreach (var tag in point.Tags)
+                        if (tag.Key == "outcome" && tag.Value is string value)
+                            CleanupOutcomes.Add(value);
+            }
             return ExportResult.Success;
         }
     }

@@ -17,6 +17,33 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
     private static readonly TimeSpan Lease = TimeSpan.FromSeconds(90);
 
     [Fact]
+    public async Task QueueGauges_CountActiveJobsButOnlyAgePendingJobs()
+    {
+        await WithJobAsync(async (db, id, processor, _) =>
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE "ConfirmationEmailJobs" SET "CreatedAtUtc" = now() - interval '5 minutes',
+                    "NextAttemptAtUtc" = now() + interval '10 minutes' WHERE "UserId" = {id}
+                """, Token);
+            using (var metrics = new ActivationMeasurements())
+            {
+                await processor.RecordQueueAsync(Token);
+                Assert.Equal(1, metrics.Gauge("active"));
+                Assert.Equal(1d / 5000, metrics.Gauge("occupancy"));
+                Assert.InRange(metrics.Gauge("oldest_pending"), 300, 320);
+            }
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE "ConfirmationEmailJobs" SET "Status" = 1, "LockId" = gen_random_uuid(),
+                    "LockedUntilUtc" = now() + interval '90 seconds' WHERE "UserId" = {id}
+                """, Token);
+            using var processing = new ActivationMeasurements();
+            await processor.RecordQueueAsync(Token);
+            Assert.Equal(1, processing.Gauge("active"));
+            Assert.Equal(0, processing.Gauge("oldest_pending"));
+        });
+    }
+
+    [Fact]
     public async Task WorkerSurvivesRejectedClaimAndSanitizesDatabaseDiagnostics()
     {
         await WithJobAsync(async (db, id, _, _) =>
@@ -78,6 +105,7 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
     [Fact]
     public async Task LockedRowsAreSkippedAndRecoveredOwnerFencesLateCompletion()
     {
+        using var metrics = new ActivationMeasurements();
         await WithJobAsync(async (db, id, processor, sender) =>
         {
             using var other = fixture.Services.CreateScope();
@@ -114,6 +142,8 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
             };
             Assert.True(await processor.ProcessNextAsync(Lease, Token));
             Assert.True(checkedOwnership);
+            Assert.Equal(1, metrics.Sum("attempts", "outcome=unknown,reason=recovery"));
+            Assert.Equal(0, metrics.Sum("attempts", "outcome=accepted,reason=none"));
             Assert.Single(sender.Messages);
             Assert.Empty(successor.Messages);
             Assert.True(await db.Database.SqlQuery<bool>($"""
@@ -130,6 +160,7 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
     [Fact]
     public async Task Retry_ReauthorizesAfterCooldownAndStopsAtTheLimit()
     {
+        using var metrics = new ActivationMeasurements();
         await WithJobAsync(async (db, id, processor, sender) =>
         {
             sender.OnSend = _ => Task.FromResult(Outcome.ConnectionFailed);
@@ -150,6 +181,9 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
             Assert.True(await processor.ProcessNextAsync(Lease, Token));
             Assert.False(await processor.ProcessNextAsync(Lease, Token));
             Assert.Single(sender.Messages);
+            Assert.Equal(1, metrics.Sum("attempts", "outcome=authorized,reason=none"));
+            Assert.Equal(1, metrics.Sum("attempts", "outcome=failed,reason=connection"));
+            Assert.Equal(1, metrics.Sum("retries", "outcome=scheduled"));
 
             sender.OnSend = _ => Task.FromResult(Outcome.TransientFailure);
             for (var i = 2; i <= 3; i++)
@@ -173,6 +207,10 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
                 FROM "ConfirmationEmailJobs" j WHERE "UserId" = {id}
                 """).SingleAsync(Token));
             Assert.False(await processor.ProcessNextAsync(Lease, Token));
+            Assert.Equal(3, metrics.Sum("attempts", "outcome=authorized,reason=none"));
+            Assert.Equal(2, metrics.Sum("attempts", "outcome=failed,reason=transient"));
+            Assert.Equal(2, metrics.Sum("retries", "outcome=scheduled"));
+            Assert.Equal(1, metrics.Sum("retries", "outcome=exhausted"));
         });
     }
 
@@ -182,6 +220,7 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
     [InlineData(Outcome.DeliveryUnknown)]
     public async Task TerminalFailure_NeverRetries(Outcome outcome)
     {
+        using var metrics = new ActivationMeasurements();
         await WithJobAsync(async (db, id, processor, sender) =>
         {
             sender.OnSend = _ => Task.FromResult(outcome);
@@ -192,6 +231,14 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
                 FROM "ConfirmationEmailJobs" j JOIN "ConfirmationEmailAttempts" a ON a."JobId" = j."Id"
                 WHERE j."UserId" = {id}
                 """).SingleAsync(Token));
+            Assert.Equal(0, metrics.Sum("retries"));
+            var expected = outcome switch
+            {
+                Outcome.AuthenticationFailed => "outcome=failed,reason=authentication",
+                Outcome.PermanentFailure => "outcome=failed,reason=permanent",
+                _ => "outcome=unknown,reason=smtp"
+            };
+            Assert.Equal(1, metrics.Sum("attempts", expected));
             if (outcome == Outcome.DeliveryUnknown)
             {
                 using var scope = fixture.Services.CreateScope();
@@ -214,8 +261,107 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
     }
 
     [Fact]
+    public async Task ProcessingAttempt_RemainsOwnedByLeaseRecoveryEvenAfterMaximumLease()
+    {
+        await WithJobAsync(async (db, id, processor, sender) =>
+        {
+            using var other = fixture.Services.CreateScope();
+            var cleanup = other.ServiceProvider.GetRequiredService<ConfirmationEmailCleanup>();
+            var checkedBothStates = false;
+            sender.OnSend = async token =>
+            {
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE "ConfirmationEmailAttempts" SET "StartedAtUtc" = now() - interval '11 minutes'
+                    WHERE "JobId" IN (SELECT "Id" FROM "ConfirmationEmailJobs" WHERE "UserId" = {id})
+                    """, token);
+                Assert.Equal(0, await cleanup.ResolveAbandonedAttemptsAsync(token));
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE "ConfirmationEmailJobs" SET "LockedUntilUtc" = now() WHERE "UserId" = {id}
+                    """, token);
+                Assert.Equal(0, await cleanup.ResolveAbandonedAttemptsAsync(token));
+                checkedBothStates = true;
+                return Outcome.Accepted;
+            };
+            Assert.True(await processor.ProcessNextAsync(Lease, Token));
+            Assert.True(checkedBothStates);
+            Assert.True(await processor.ProcessNextAsync(Lease, Token));
+            Assert.Equal((short)3, await StatusAsync(db, id));
+            Assert.Single(sender.Messages);
+        });
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task DetachedAttempt_OnlyFirstCommittedOutcomeWins(bool renew, bool recoveryFirst)
+    {
+        using var metrics = new ActivationMeasurements();
+        await WithJobAsync(async (db, id, processor, sender) =>
+        {
+            using var other = fixture.Services.CreateScope();
+            var services = other.ServiceProvider;
+            var store = services.GetRequiredService<ApplicationDbContext>();
+            var cleanup = services.GetRequiredService<ConfirmationEmailCleanup>();
+            var job = await db.Database.SqlQuery<Guid>($"""
+                SELECT "Id" AS "Value" FROM "ConfirmationEmailJobs" WHERE "UserId" = {id}
+                """).SingleAsync(Token);
+            var detached = false;
+            sender.OnSend = async token =>
+            {
+                var email = Assert.Single(sender.Messages).Recipient;
+                if (renew)
+                {
+                    await store.Users.Where(u => u.Id == id).ExecuteUpdateAsync(update =>
+                        update.SetProperty(u => u.RegistrationExpiresAtUtc, DateTimeOffset.UtcNow.AddDays(-1)), token);
+                    var registration = services.GetRequiredService<IUserRegistrationService>();
+                    Assert.Equal(id, (await registration.RegisterAsync(email, token)).Value.UserId);
+                }
+                else
+                    Assert.Equal(1, await store.Users.Where(u => u.Id == id).ExecuteDeleteAsync(token));
+
+                Assert.Equal(0, await cleanup.ResolveAbandonedAttemptsAsync(token));
+                Assert.NotNull(await services.GetRequiredService<IRecipientAvailability>().RestrictionAsync(email, token));
+                if (recoveryFirst)
+                {
+                    await store.Database.ExecuteSqlInterpolatedAsync($"""
+                        UPDATE "ConfirmationEmailAttempts" SET "StartedAtUtc" = now() - interval '12 minutes'
+                        WHERE "JobId" = {job}
+                        """, token);
+                    using var competitor = fixture.Services.CreateScope();
+                    var second = competitor.ServiceProvider.GetRequiredService<ConfirmationEmailCleanup>();
+                    var counts = await Task.WhenAll(cleanup.ResolveAbandonedAttemptsAsync(token),
+                        second.ResolveAbandonedAttemptsAsync(token));
+                    Assert.Equal(1, counts.Sum());
+                }
+                detached = true;
+                return Outcome.Accepted;
+            };
+            Assert.True(await processor.ProcessNextAsync(Lease, Token));
+            Assert.True(detached);
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE "ConfirmationEmailAttempts" SET "StartedAtUtc" = now() - interval '15 minutes'
+                WHERE "JobId" = {job}
+                """, Token);
+            Assert.Equal(0, await cleanup.ResolveAbandonedAttemptsAsync(Token));
+            Assert.Equal((short)(recoveryFirst ? Outcome.DeliveryUnknown : Outcome.Accepted),
+                await db.Database.SqlQuery<short>($"""
+                    SELECT "Outcome" AS "Value" FROM "ConfirmationEmailAttempts" WHERE "JobId" = {job}
+                    """).SingleAsync(Token));
+            Assert.Equal(2, metrics.Sum("attempts")); // One authorization and one terminal outcome.
+            Assert.Equal(1, metrics.Sum("attempts", recoveryFirst
+                ? "outcome=unknown,reason=recovery" : "outcome=accepted,reason=none"));
+            Assert.Equal(0, metrics.Sum("retries"));
+            Assert.False(await processor.ProcessNextAsync(Lease, Token));
+            Assert.Single(sender.Messages);
+        });
+    }
+
+    [Fact]
     public async Task ExpiredOwner_CannotCommitLateResultEvenBeforeRecovery()
     {
+        using var metrics = new ActivationMeasurements();
         await WithJobAsync(async (db, id, processor, sender) =>
         {
             sender.OnSend = async token =>
@@ -226,6 +372,8 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
                 return Outcome.TransientFailure;
             };
             Assert.True(await processor.ProcessNextAsync(Lease, Token));
+            Assert.Equal(1, metrics.Sum("attempts"));
+            Assert.Equal(0, metrics.Sum("retries"));
             Assert.True(await db.Database.SqlQuery<bool>($"""
                 SELECT (j."Status" = 1 AND a."Outcome" IS NULL AND a."CompletedAtUtc" IS NULL) AS "Value"
                 FROM "ConfirmationEmailJobs" j JOIN "ConfirmationEmailAttempts" a ON a."Id" = j."LockId"
@@ -257,6 +405,7 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
     [Fact]
     public async Task FailedAttemptInsert_RollsBackCounterAndNeverInvokesSmtp()
     {
+        using var metrics = new ActivationMeasurements();
         await WithJobAsync(async (db, id, processor, sender) =>
         {
             await db.Database.ExecuteSqlRawAsync("""
@@ -271,6 +420,7 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
             {
                 var error = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => processor.ProcessNextAsync(Lease, Token));
                 Assert.Equal("P0001", error.SqlState);
+                Assert.Equal(0, metrics.Sum("attempts"));
                 Assert.Empty(sender.Messages);
                 Assert.True(await db.Database.SqlQuery<bool>($"""
                     SELECT (j."AttemptCount" = 0 AND NOT EXISTS (
@@ -304,6 +454,7 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
     [Fact]
     public async Task ShutdownDuringSmtpPersistsAcceptanceAndStopsFurtherClaims()
     {
+        using var metrics = new ActivationMeasurements();
         await WithJobAsync(async (db, id, processor, sender) =>
         {
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(Token);
@@ -315,6 +466,7 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
             };
             Assert.True(await processor.ProcessNextAsync(Lease, stop.Token));
             Assert.Equal((short)2, await StatusAsync(db, id));
+            Assert.Equal(1, metrics.Sum("attempts", "outcome=accepted,reason=none"));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => processor.ProcessNextAsync(Lease, stop.Token));
             Assert.Single(sender.Messages);
         });

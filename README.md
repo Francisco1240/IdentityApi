@@ -40,7 +40,7 @@ Registration does not modify active accounts or extend live registrations. An ex
 
 The adapter maps recognized Identity error codes to fixed Application-owned messages, deduplicates equivalent validation errors, and returns Conflict for existing accounts. Precedence is unknown failure, validation errors, then conflict; ValidationResult never mixes conflict and validation types. An empty or unrecognized failed IdentityResult becomes Registration.Failed (Failure). PostgreSQL unique violations are translated only for EmailIndex and UserNameIndex, and the rejected entity is detached so a later save cannot retry it. Unexpected infrastructure exceptions propagate to the existing global error handler. No generic repository, unit of work, separate mapper interface or additional package is introduced.
 
-Cancellation is checked before registration starts. Identity has no cancellation-token overload for CreateAsync. A disconnect after a successful save does not undo the registration or the scheduled job. Neither handler calls SMTP.
+Cancellation is checked before registration starts. Identity has no cancellation-token overload for CreateAsync. The admission transaction must commit after SaveChanges. A disconnect after commit leaves both registration and job durable. Neither handler calls SMTP.
 
 ### POST /api/users/register
 
@@ -81,7 +81,7 @@ Limits are local to each process and reset on restart. IPv4-mapped IPv6 peers sh
 2. **4.5.2 — Secure activation** (implemented). Verify mailbox ownership before establishing the effective password. Prevent credential replacement through link reuse and define pending-account expiry before enabling sign-in.
 3. **4.5.3 — Transactional email scheduling** (producer implemented). Persist the registration and its activation job atomically. Deploy jointly with 4.5.4.
 4. **4.5.4 — Background delivery** (implemented). Each instance processes one job at a time using recoverable PostgreSQL reservations.
-5. **4.5.5 — Delivery safeguards.** Persistent attempt history, recipient cooldowns, shared SMTP budgets, bounded retries, recovery of uncertain deliveries, global queue capacity and retention are active.
+5. **4.5.5 — Delivery safeguards.** Persistent attempt history, recipient cooldowns, shared SMTP budgets, bounded retries, recovery of uncertain deliveries, global queue capacity, retention and delivery metrics are active.
 6. **4.5.6 — Deployment checks.** Verify trusted proxies, telemetry, load and residual timing differences.
 7. **4.5.7 — Recovery and release verification.** Exercise restarts and concurrency and document delivery guarantees.
 
@@ -125,7 +125,7 @@ Each instance runs `ConfirmationEmailCleanupWorker` after every `CleanupInterval
 | `FailedJobRetentionDays` | 14 days | Failed jobs, including uncertain delivery |
 | `AttemptRetentionHours` | 48 hours | Resolved attempts after completion, independently of user and job deletion |
 
-Attempt retention must exceed both 24 hours and the unknown-delivery cooldown. Unresolved attempts remain in history. Preregistration cleanup skips accounts with Pending or Processing jobs to avoid cascading deletion during delivery. Deleting an eligible expired account can still remove terminal jobs before their retention deadline.
+Attempt retention must exceed both 24 hours and the unknown-delivery cooldown. The cleanup worker resolves abandoned attempts in bounded batches before applying retention. It never deletes unfinished attempts. Retention runs from actual completion, including recovery. Preregistration cleanup skips accounts with Pending or Processing jobs to avoid cascading deletion during delivery. Deleting an eligible expired account can still remove terminal jobs before their retention deadline.
 
 ### Attempt history, SMTP authorization and retries
 
@@ -133,7 +133,17 @@ The `AddConfirmationEmailAttempts` migration initializes old and new jobs with z
 
 `ConfirmationEmailAttempts` retains only the reservation UUID, historical job UUID, pseudonymous 32-byte recipient key, timestamps and optional outcome. There are no cascading references to accounts or jobs. An unfinished attempt has neither completion time nor outcome. No historical sends are inferred. Rolling back drops the new history.
 
-The `ConfirmationEmailPolicy` section in `WebApi/appsettings.json` supplies the validated limits. By default a recipient can start one attempt every 60 seconds, up to five per rolling hour and ten per rolling 24 hours. An explicit DeliveryUnknown result blocks the recipient for five minutes from completion. All instances sharing the database have a common budget of 30 starts per minute, 300 per hour and 1,000 per 24 hours. The most restrictive deadline wins. Even rejected and unfinished attempts consume capacity. HTTP requests and job reservations do not.
+Set limits in `WebApi/appsettings.json` under `ConfirmationEmailPolicy` or use environment variables prefixed with `ConfirmationEmailPolicy__`. All instances must share the same policy and persistent `RecipientHashKey`. Use a separate Base64 secret containing at least 32 random bytes. Changing this secret breaks continuity with the retained history.
+
+| Keys | Defaults | Enforcement |
+|---|---|---|
+| `RecipientCooldown`, `UnknownDeliveryCooldown` | 1 min, 5 min | From authorization and from uncertain completion or recovery, respectively |
+| `RecipientHourlyLimit`, `RecipientDailyLimit` | 5, 10 | Per recipient in rolling 1-hour and 24-hour windows |
+| `GlobalMinuteLimit`, `GlobalHourlyLimit`, `GlobalDailyLimit` | 30, 300, 1,000 | Shared across instances in rolling 1-minute, 1-hour and 24-hour windows |
+| `MaxAttemptsPerJob`, `InitialRetryDelay`, `MaxRetryDelay`, `JitterPercentage` | 3, 1 min, 15 min, 20 | Includes the first attempt. Every retry needs fresh authorization. |
+| `MaxActiveJobs`, `CleanupInterval`, `CleanupBatchSize` | 5,000, 1 hour, 500 | Admission and periodic retention as described above |
+
+The latest applicable deadline wins. An attempt leaves its window at the exact boundary. Every committed authorization consumes budget, including unfinished attempts and SMTP rejections. Requests, reservations and quota deferrals consume no SMTP budget.
 
 Registration and renewal stage the initial job at the earliest recipient availability. A resend during a cooldown or recipient quota returns the same empty 204 without scheduling another job. There is no recipient-specific Retry-After. The worker rechecks every limit before SMTP, including after lease recovery. When a window is full it releases the job to Pending at NextAttemptAtUtc without charging an attempt. A delay beyond registration expiry cancels the job.
 
@@ -147,12 +157,10 @@ The expiry snapshot identifies the registration generation at PostgreSQL timesta
 
 ### Coordinated cutover
 
-1. Pause registration and resend traffic. Drain existing HTTP/SMTP operations and stop all direct-send instances.
-2. Apply the reviewed `AddConfirmationEmailJobs`, `AddConfirmationEmailJobReservations` and `AddConfirmationEmailAttempts` migrations in order with consumers and writers stopped. The second migration returns any legacy Processing rows without an owner to Pending and adds an index for expired leases. The third prepares job scheduling metadata and creates an empty history.
-3. Deploy the producer and the matching consumer with authorization together. Verify one controlled request through delivery before reopening public traffic. Existing links remain valid and eligible historical accounts can request a resend.
-4. Never run both delivery paths concurrently. If rollback is needed, pause intake, preserve the table and reconcile outstanding jobs and uncertain SMTP outcomes before re-enabling direct delivery. The Down migration drops the queue.
-
-The `IdentityApi.Activation` meter reports `identity.activation.scheduling` with bounded operation and outcome labels only. An unchanged resend covers ineligible accounts, blocked recipients and requests already represented by a job. Scheduling failures remain distinct from transport failures.
+1. Verify shared policy, HMAC secret, Data Protection key ring, application name and SMTP configuration. Pause registration and resend, drain in-flight operations and stop older producers and consumers. Reconcile any legacy sends without attempt history before resuming.
+2. Back up the database. Apply only outstanding reviewed migrations in order, ending with `AddConfirmationEmailJobs`, `AddConfirmationEmailJobReservations` and `AddConfirmationEmailAttempts`. Phase 4.5.5.5 requires no schema changes.
+3. Deploy matching producers and consumers together. Keep direct SMTP delivery disabled. Check readiness, perform a controlled registration and activation, then verify the authorization, acceptance and queue metrics before reopening traffic. Readiness alone does not test SMTP.
+4. For rollback, pause admission and drain workers first. Preserve the outbox, attempts and secrets. Reconcile uncertain sends before switching versions. Avoid destructive down migrations or blind replay of outstanding messages.
 
 ## Confirmation email delivery
 
@@ -172,7 +180,36 @@ Each claim and completion has its own 5-second cancellation budget. Lookup, toke
 
 **Uncertain delivery.** Sent means SMTP accepted the message. A failed QUIT preserves acceptance. A lost final reply closes the job as Failed with DeliveryUnknown. During recovery the worker checks the expired LockId against the attempt history. Without authorization it can resume processing. With authorization it atomically closes the unfinished attempt and job as DeliveryUnknown, even if the crash happened before submission. Neither case of uncertain delivery triggers automatic resubmission. An explicit resend is subject to `UnknownDeliveryCooldown` (five minutes from completion or recovery) and the usual quotas. An earlier message may still arrive, so duplicates remain possible.
 
-The `IdentityApi.Activation` meter also publishes `identity.activation.jobs` (reservation, recovery, lost ownership and outcomes) and `identity.activation.processing` (seconds). Inspect failed jobs and unknown outcomes before manual intervention. Keep addresses, job and user IDs, lock values, tokens, raw replies and exception details out of telemetry. SMTP availability does not gate health checks.
+### Recovery after renewal or deletion
+
+Renewal cancels the previous job and clears its lease. Account deletion can remove the job entirely. A committed authorization survives both events. A worker that finishes normally can still record its result. If it crashes, the cleanup worker can mark the unfinished attempt `DeliveryUnknown` once ten minutes have elapsed since authorization. This is the shared maximum lease across instances. Processing jobs, including expired leases, remain the responsibility of the delivery worker.
+
+Recovery uses the PostgreSQL clock and `FOR UPDATE SKIP LOCKED` on attempts. Both completion paths only update unfinished rows. The first committed result wins. A late reply cannot overwrite it or add a second outcome metric. Recovery never queues another message, consumes another attempt or moves the original quota windows.
+
+For cancelled or missing jobs the provisional recipient block ends at `StartedAtUtc + MaximumLease + CleanupInterval + UnknownDeliveryCooldown` (10 + 60 + 5 minutes by default). This covers the safety margin and a full sweep interval. Recovery normally replaces it with five minutes from completion, capped at the original deadline. A delayed sweep records its actual completion time without restarting an expired block. A real result clears the provisional restriction. Normal recipient cooldowns, quotas and deadlines already persisted on replacement jobs still apply. Keep the cleanup interval short relative to registration lifetime.
+
+### Delivery metrics and suggested alerts
+
+OpenTelemetry subscribes to the `IdentityApi.Activation` meter. All names below start with `identity.activation.`. Use the OTLP settings in the observability section to export them. Labels are fixed categories. Never add addresses, recipient hashes, IDs, tokens, links, SMTP responses or exception text.
+
+| Instrument | Interpretation |
+|---|---|
+| `scheduling` | Counter by `operation` and `outcome`. `full` counts capacity rejections before account lookup. `suppressed_cooldown` and `suppressed_quota` count resends matching recipient history, regardless of account state. The latest deadline determines the label and quota wins ties. `unchanged` covers other no-ops. |
+| `attempts` | Counter by `outcome` and `reason`. Committed starts use `authorized/none`. Completions use `accepted/none`, `failed` with `connection`, `transient`, `permanent` or `authentication`, or `unknown` with `smtp` or `recovery`. Count starts and completions separately. |
+| `retries` | Counter by `outcome` of `scheduled` or `exhausted`. Includes exhaustion after a limit reduction. Expiry and quota deferrals are separate from exhaustion. |
+| `jobs`, `processing` | Lifecycle events by `outcome` (including `deferred`, `lost` and `recovered`) and processing duration histogram in seconds. A job can produce several events. |
+| `queue.active`, `queue.occupancy` | Gauges of Pending plus Processing jobs and their fraction of MaxActiveJobs. Occupancy can exceed 1 after lowering the limit. |
+| `queue.oldest_pending` | Age in seconds since creation of the oldest Pending job, including future retries and quota deferrals. Zero when none are pending. |
+| `cleanup.deleted`, `cleanup.duration` | Rows removed per table (`jobs`, `attempts`) and histogram in seconds per periodic run with `outcome=success` or `failed`. Histogram counts include empty runs. A later failure can follow successful batches. Shutdown cancellation is excluded. |
+
+The consumer samples all three gauges in one aggregate query after a processing cycle, at most once per minute per instance when observed. Sampling has a two-second budget. Export callbacks never access PostgreSQL. Use the maximum of fresh replica samples for a conservative queue estimate. A stalled worker can leave a stale sample. Sum counter increments across replicas and allow for restarts. A crash between commit and measurement can lose events. PostgreSQL remains authoritative for quotas and reconciliation.
+
+#### Suggested alerts to tune against normal traffic
+
+- Investigate any SMTP authentication failure, repeated uncertain deliveries or exhausted attempts. Verify relay credentials and provider status before considering an explicit resend.
+- Warn at occupancy above 80% for five minutes. Escalate on sustained `full` responses or a rising backlog with no accepted sends. Compare oldest age with retry deadlines and quota windows before diagnosing a stall.
+- Investigate missing worker samples, repeated lost leases, two consecutive cleanup failures or no cleanup observations for twice the configured interval. Check database latency and detached attempts that remain unfinished beyond the maximum lease plus a cleanup interval. Recovered attempts contribute to `unknown/recovery` once.
+- Watch suppression rates by reason alongside HTTP rate limits. A surge can indicate abuse or overly restrictive quotas. SMTP acceptance does not guarantee inbox delivery, and SMTP offers no exactly-once guarantee.
 
 ### POST /api/users/resend-confirmation
 
@@ -325,7 +362,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 172 cases. Selected areas are listed below.
+The Docker-free suite has 174 cases. Selected areas are listed below.
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
@@ -344,8 +381,8 @@ The Docker-free suite has 172 cases. Selected areas are listed below.
 | Identity policies | 8 | ASCII/Unicode length boundaries, spaces, native hashing, unique-email option and unrestricted username character set |
 | Email confirmation tokens | 5 | Native provider and lifetime, tampering, user/purpose/stamp binding, expiration and key persistence across isolated hosts |
 | ActivateAccount command and service | 22 | Input validation, safe serialization, Mediator dispatch, expiry, password retry, replay prevention, conflicts and failed write cleanup |
-| Confirmation email transport | 13 | Startup validation, loopback SMTP, MIME links, SMTPUTF8, TLS enforcement, rejection privacy, timeout, cancellation and input safety |
-| Confirmation email delivery | 2 | Scoped registration, empty identifiers, cancellation before lookup and sanitized store failure |
+| Confirmation email transport | 14 | Startup validation, loopback SMTP, MIME links, SMTPUTF8, TLS enforcement, rejection privacy, timeout, cancellation and input safety |
+| Confirmation email delivery | 3 | Shared lease limit, scoped registration, empty identifiers, cancellation before lookup and sanitized store failure |
 | Confirmation email retry policy | 3 | Retryable outcomes, attempt limit, exponential backoff, jitter and delay bounds |
 | Registration adapter | 15 | Full queue rejection before Identity, safe error translation, multiple errors and precedence, joint job staging, failed insert cleanup, unrelated exception propagation, response shape and cancellation |
 
@@ -405,7 +442,7 @@ Failure and any unmapped error type return HTTP 500 with the same generic title 
 
 RequestId is the local HttpContext.TraceIdentifier. TraceId and SpanId come from Activity. MVC ProblemDetails, including client errors from HandleFailure, and the built-in ProblemDetails writer use Activity.Id for traceId when available. The exception handler's JSON fallback uses HttpContext.TraceIdentifier.
 
-OpenTelemetry subscribes to ASP.NET Core, HttpClient and Npgsql traces and the native HTTP, Kestrel and runtime meters. The default service name is IdentityApi. There are no manual business spans, OTLP log exporters or additional observability containers.
+OpenTelemetry subscribes to ASP.NET Core, HttpClient and Npgsql traces, the native HTTP, Kestrel and runtime meters and `IdentityApi.Activation`. The default service name is IdentityApi. There are no manual business spans, OTLP log exporters or additional observability containers.
 
 OTLP export is disabled by default. To enable it explicitly:
 
@@ -437,7 +474,7 @@ Registration and resend persist work without waiting for SMTP. Recipient and sha
 
 **Activation links.** The frontend is still pending. Use HTTPS and keep fragments and request bodies out of analytics, proxy logs and traces. Measure timing differences between invalid links and missing accounts before public exposure.
 
-Delivery failure flags require an active trace. Verify telemetry redaction and monitoring in the deployed environment. Local checks did not include an external OTLP collector.
+Delivery metrics work independently of HTTP traces. Verify telemetry redaction and monitoring in the deployed environment. Local checks did not include an external OTLP collector.
 
 `/health/live` checks only process availability. `/health/ready` reuses ApplicationDbContext connectivity and returns native Healthy/Unhealthy text with 200/503. Neither endpoint checks business behavior or pending migrations. Development migrations run before the endpoints become available. No custom retry policy, health publisher, container-level API healthcheck or automatic restart mechanism is configured.
 

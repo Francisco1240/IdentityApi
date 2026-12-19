@@ -6,10 +6,12 @@ using Outcome = Application.Abstractions.Email.ConfirmationEmailDeliveryOutcome;
 
 namespace Persistence.Email;
 
+public sealed record EmailRestriction(DateTimeOffset Until, bool Quota);
+
 // Producers can check the recipient's schedule but cannot reserve SMTP capacity.
 public interface IRecipientAvailability
 {
-    Task<DateTimeOffset?> BlockedUntilAsync(string email, CancellationToken cancellationToken);
+    Task<EmailRestriction?> RestrictionAsync(string email, CancellationToken cancellationToken);
 }
 
 internal enum AttemptAuthorization { Rejected, Deferred, Granted }
@@ -17,22 +19,29 @@ internal enum AttemptAuthorization { Rejected, Deferred, Granted }
 internal sealed class ConfirmationEmailAttemptLimiter(ApplicationDbContext db, RecipientKeyGenerator keys,
     IOptions<ConfirmationEmailPolicyOptions> options) : IRecipientAvailability
 {
-    public Task<DateTimeOffset?> BlockedUntilAsync(string email, CancellationToken cancellationToken) =>
-        BlockedUntilAsync(keys.Generate(email), false, cancellationToken);
+    public Task<EmailRestriction?> RestrictionAsync(string email, CancellationToken cancellationToken) =>
+        RestrictionAsync(keys.Generate(email), false, cancellationToken);
 
     // The Nth newest start leaves the rolling window when another attempt becomes possible.
     // Include unfinished attempts, even if the originating account or job has been deleted.
-    private Task<DateTimeOffset?> BlockedUntilAsync(byte[] key, bool global, CancellationToken token)
+    private Task<EmailRestriction?> RestrictionAsync(byte[] key, bool global, CancellationToken token)
     {
         var policy = options.Value;
-        return db.Database.SqlQuery<DateTimeOffset?>($"""
-            SELECT CASE WHEN due > statement_timestamp() THEN due END AS "Value"
-            FROM (SELECT GREATEST(
+        return db.Database.SqlQuery<EmailRestriction>($"""
+            WITH deadlines AS MATERIALIZED (
+            SELECT GREATEST(
                 (SELECT max("StartedAtUtc") + {policy.RecipientCooldown}
                     FROM "ConfirmationEmailAttempts" WHERE "RecipientKey" = {key}),
-                (SELECT max("CompletedAtUtc") + {policy.UnknownDeliveryCooldown}
-                    FROM "ConfirmationEmailAttempts" WHERE "RecipientKey" = {key}
-                    AND "Outcome" = {(short)Outcome.DeliveryUnknown}),
+                (SELECT max(CASE WHEN j."Id" IS NULL OR j."Status" = 4 THEN
+                        -- PostgreSQL LEAST ignores NULL: before recovery use the fixed deadline.
+                        -- A late sweep must not restart a cooldown that already elapsed.
+                        LEAST(a."CompletedAtUtc", a."StartedAtUtc" + {policy.RecoveryWindow})
+                    ELSE a."CompletedAtUtc" END) + {policy.UnknownDeliveryCooldown}
+                    FROM "ConfirmationEmailAttempts" a
+                    LEFT JOIN "ConfirmationEmailJobs" j ON j."Id" = a."JobId"
+                    WHERE a."RecipientKey" = {key}
+                      AND (a."Outcome" IS NULL OR a."Outcome" = {(short)Outcome.DeliveryUnknown}))
+            ) AS cooldown, GREATEST(
                 (SELECT "StartedAtUtc" + interval '1 hour' FROM "ConfirmationEmailAttempts"
                     WHERE "RecipientKey" = {key} AND "StartedAtUtc" > statement_timestamp() - interval '1 hour'
                     ORDER BY "StartedAtUtc" DESC LIMIT 1 OFFSET {policy.RecipientHourlyLimit - 1}),
@@ -50,8 +59,11 @@ internal sealed class ConfirmationEmailAttemptLimiter(ApplicationDbContext db, R
                         WHERE "StartedAtUtc" > statement_timestamp() - interval '24 hours'
                         ORDER BY "StartedAtUtc" DESC LIMIT 1 OFFSET {policy.GlobalDailyLimit - 1})
                 ) END
-            ) AS due) AS availability
-            """).SingleAsync(token);
+            ) AS quota)
+            SELECT GREATEST(cooldown, quota) AS "Until",
+                quota IS NOT NULL AND (cooldown IS NULL OR quota >= cooldown) AS "Quota"
+            FROM deadlines WHERE GREATEST(cooldown, quota) > statement_timestamp()
+            """).SingleOrDefaultAsync(token);
     }
 
     internal async Task<AttemptAuthorization> AuthorizeAsync(Guid jobId, Guid lockId, ApplicationUser user, CancellationToken token)
@@ -77,7 +89,7 @@ internal sealed class ConfirmationEmailAttemptLimiter(ApplicationDbContext db, R
         // One database-wide lock namespace for IdentityApi activation SMTP. READ COMMITTED
         // gives the next statement a fresh snapshot after the previous authorizer commits.
         await db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(45455, 2)", token);
-        var blockedUntil = await BlockedUntilAsync(key, true, token);
+        var blockedUntil = (await RestrictionAsync(key, true, token))?.Until;
         if (blockedUntil >= user.RegistrationExpiresAtUtc)
             return AttemptAuthorization.Rejected;
 
@@ -114,6 +126,7 @@ internal sealed class ConfirmationEmailAttemptLimiter(ApplicationDbContext db, R
             return AttemptAuthorization.Rejected;
 
         await transaction.CommitAsync(token);
+        ConfirmationEmailMetrics.Authorized();
         return AttemptAuthorization.Granted;
     }
 }

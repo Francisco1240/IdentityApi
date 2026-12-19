@@ -10,6 +10,7 @@ public sealed class ConfirmationEmailWorker(IServiceScopeFactory scopes, TimePro
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var settings = options.Value;
+        long? lastSample = null;
         while (!stoppingToken.IsCancellationRequested)
         {
             var delay = settings.PollingInterval;
@@ -17,7 +18,14 @@ public sealed class ConfirmationEmailWorker(IServiceScopeFactory scopes, TimePro
             {
                 await using var scope = scopes.CreateAsyncScope();
                 var processor = scope.ServiceProvider.GetRequiredService<ConfirmationEmailJobProcessor>();
-                if (await processor.ProcessNextAsync(settings.LeaseDuration, stoppingToken))
+                var processed = await processor.ProcessNextAsync(settings.LeaseDuration, stoppingToken);
+                if (!stoppingToken.IsCancellationRequested &&
+                    (lastSample is null || clock.GetElapsedTime(lastSample.Value) >= TimeSpan.FromMinutes(1)))
+                {
+                    lastSample = clock.GetTimestamp();
+                    await processor.RecordQueueAsync(stoppingToken);
+                }
+                if (processed)
                     continue;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }

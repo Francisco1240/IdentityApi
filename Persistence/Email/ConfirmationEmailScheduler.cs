@@ -1,4 +1,3 @@
-using System.Diagnostics.Metrics;
 using Application.Abstractions.Email;
 using Domain.Shared;
 using Microsoft.AspNetCore.Identity;
@@ -11,11 +10,8 @@ namespace Persistence.Email;
 internal sealed class ConfirmationEmailScheduler(ApplicationDbContext db, UserManager<ApplicationUser> users,
     IRecipientAvailability availability, IConfirmationEmailAdmission admission) : IConfirmationEmailScheduler
 {
-    private static readonly Meter Meter = new("IdentityApi.Activation");
-    private static readonly Counter<long> Requests = Meter.CreateCounter<long>("identity.activation.scheduling");
-
     internal static void Record(string operation, string outcome) =>
-        Requests.Add(1, new("operation", operation), new("outcome", outcome));
+        ConfirmationEmailMetrics.Scheduling.Add(1, new("operation", operation), new("outcome", outcome));
 
     internal static bool IsUnavailable(Exception error)
     {
@@ -43,19 +39,25 @@ internal sealed class ConfirmationEmailScheduler(ApplicationDbContext db, UserMa
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 SELECT 1 FROM "AspNetUsers" WHERE "NormalizedEmail" = {normalized} FOR UPDATE
                 """, cancellationToken);
-            var blocked = await availability.BlockedUntilAsync(email, cancellationToken) is not null;
+            var restriction = await availability.RestrictionAsync(email, cancellationToken);
+            // Keep the same statement sequence for blocked and unblocked addresses.
             var inserted = await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO "ConfirmationEmailJobs"
                     ("Id", "UserId", "RegistrationExpiresAtUtc", "CreatedAtUtc", "NextAttemptAtUtc", "Status")
                 SELECT {Guid.NewGuid()}, "Id", "RegistrationExpiresAtUtc", statement_timestamp(), statement_timestamp(), 0
                 FROM "AspNetUsers"
-                WHERE NOT {blocked} AND "NormalizedEmail" = {normalized}
+                WHERE {restriction is null} AND "NormalizedEmail" = {normalized}
                   AND NOT "EmailConfirmed" AND "PasswordHash" IS NULL
                   AND "Email" IS NOT NULL AND "RegistrationExpiresAtUtc" > statement_timestamp()
                 ON CONFLICT ("UserId") WHERE "Status" IN (0, 1) DO NOTHING
                 """, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
-            Record("resend", inserted == 1 ? "scheduled" : "unchanged");
+            Record("resend", restriction switch
+            {
+                { Quota: true } => "suppressed_quota",
+                { Quota: false } => "suppressed_cooldown",
+                _ => inserted == 1 ? "scheduled" : "unchanged"
+            });
             return Result.Success();
         }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested)

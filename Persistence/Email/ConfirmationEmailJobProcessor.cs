@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Diagnostics.Metrics;
 using Application.Abstractions.Email;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -13,18 +12,42 @@ namespace Persistence.Email;
 public sealed class ConfirmationEmailJobProcessor(ApplicationDbContext db, IConfirmationEmailDelivery delivery,
     ILogger<ConfirmationEmailJobProcessor> logger, IOptions<ConfirmationEmailPolicyOptions> options)
 {
-    private static readonly Meter Meter = new("IdentityApi.Activation");
-    private static readonly Counter<long> Events = Meter.CreateCounter<long>("identity.activation.jobs");
-    private static readonly Histogram<double> Duration = Meter.CreateHistogram<double>("identity.activation.processing", "s");
     private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(5);
     public static TimeSpan MinimumLease => WriteTimeout * 2 + Identity.ConfirmationEmailDelivery.DeliveryTimeout
         + TimeSpan.FromSeconds(10);
+    public static TimeSpan MaximumLease { get; } = TimeSpan.FromMinutes(10);
 
     private sealed record Reservation(Guid Id, Guid? PreviousLock, short Attempts);
+    private sealed record QueueSnapshot(long Active, double OldestSeconds);
+
+    public async Task RecordQueueAsync(CancellationToken stoppingToken)
+    {
+        if (!ConfirmationEmailMetrics.QueueEnabled)
+            return;
+
+        // One snapshot for all gauges, outside the lease and the export callback.
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        budget.CancelAfter(TimeSpan.FromSeconds(2));
+        try
+        {
+            var snapshot = await db.Database.SqlQueryRaw<QueueSnapshot>("""
+                SELECT count(*) AS "Active",
+                    GREATEST(0, extract(epoch FROM statement_timestamp() -
+                        (min("CreatedAtUtc") FILTER (WHERE "Status" = 0))))::double precision AS "OldestSeconds"
+                FROM "ConfirmationEmailJobs" WHERE "Status" IN (0, 1)
+                """).SingleAsync(budget.Token);
+            ConfirmationEmailMetrics.Queue(snapshot.Active, options.Value.MaxActiveJobs, snapshot.OldestSeconds);
+        }
+        catch (Exception) when (!stoppingToken.IsCancellationRequested)
+        {
+            logger.LogWarning("Activation queue metrics could not be sampled.");
+        }
+    }
 
     public async Task<bool> ProcessNextAsync(TimeSpan lease, CancellationToken stoppingToken)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(lease, MinimumLease);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(lease, MaximumLease);
         stoppingToken.ThrowIfCancellationRequested();
         if (db.Database.CurrentTransaction is not null || System.Transactions.Transaction.Current is not null)
             throw new InvalidOperationException("Activation delivery requires a scope without a transaction.");
@@ -37,6 +60,10 @@ public sealed class ConfirmationEmailJobProcessor(ApplicationDbContext db, IConf
         Count(reservation.PreviousLock.HasValue ? "recovered" : "reserved");
         if (closed is not null)
         {
+            if (closed == nameof(Outcome.DeliveryUnknown))
+                ConfirmationEmailMetrics.Completed(Outcome.DeliveryUnknown, recovered: true);
+            else
+                ConfirmationEmailMetrics.Retry(exhausted: true);
             logger.LogWarning("Activation job closed during reservation ({Reason}).", closed);
             Count(closed);
             return true;
@@ -55,7 +82,7 @@ public sealed class ConfirmationEmailJobProcessor(ApplicationDbContext db, IConf
         }
 
         var status = outcome == Outcome.Deferred ? null : await FinishAsync(reservation, lockId, outcome);
-        Duration.Record(Stopwatch.GetElapsedTime(started).TotalSeconds);
+        ConfirmationEmailMetrics.Processing.Record(Stopwatch.GetElapsedTime(started).TotalSeconds);
         if (outcome == Outcome.Deferred)
             Count("deferred");
         else if (status is null)
@@ -74,7 +101,7 @@ public sealed class ConfirmationEmailJobProcessor(ApplicationDbContext db, IConf
     }
 
     private static void Count(string outcome) =>
-        Events.Add(1, new KeyValuePair<string, object?>("outcome", outcome));
+        ConfirmationEmailMetrics.Jobs.Add(1, new KeyValuePair<string, object?>("outcome", outcome));
 
     private async Task<Status?> FinishAsync(Reservation reservation, Guid lockId, Outcome? outcome)
     {
@@ -98,12 +125,15 @@ public sealed class ConfirmationEmailJobProcessor(ApplicationDbContext db, IConf
             completed = await db.Database.ExecuteSqlInterpolatedAsync($"""
                 UPDATE "ConfirmationEmailAttempts"
                 SET "CompletedAtUtc" = GREATEST(statement_timestamp(), "StartedAtUtc"), "Outcome" = {(short)result}
-                WHERE "Id" = {lockId} AND "JobId" = {reservation.Id} AND "CompletedAtUtc" IS NULL
+                WHERE "Id" = {lockId} AND "JobId" = {reservation.Id}
+                  AND "CompletedAtUtc" IS NULL AND "Outcome" IS NULL
                 """, token);
         }
         if (job is null or { Status: Status.Cancelled })
         {
             await transaction.CommitAsync(token);
+            if (completed == 1 && outcome.HasValue)
+                ConfirmationEmailMetrics.Completed(outcome.Value);
             return null;
         }
 
@@ -146,6 +176,15 @@ public sealed class ConfirmationEmailJobProcessor(ApplicationDbContext db, IConf
             return null; // Roll back the attempt update too.
 
         await transaction.CommitAsync(token);
+        if (completed == 1 && outcome.HasValue)
+        {
+            ConfirmationEmailMetrics.Completed(outcome.Value);
+            if (next.HasValue)
+                ConfirmationEmailMetrics.Retry(exhausted: false);
+            else if (outcome is Outcome.ConnectionFailed or Outcome.TransientFailure &&
+                     job.AttemptCount >= options.Value.MaxAttemptsPerJob)
+                ConfirmationEmailMetrics.Retry(exhausted: true);
+        }
         return status;
     }
 
