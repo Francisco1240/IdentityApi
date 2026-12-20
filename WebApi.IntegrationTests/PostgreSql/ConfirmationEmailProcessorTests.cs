@@ -1,6 +1,9 @@
+using System.Data.Common;
 using Application.Abstractions.Email;
 using Application.Abstractions.Identity;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Persistence;
 using Persistence.Email;
@@ -400,6 +403,123 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture)
             Assert.Single(sender.Messages);
             Assert.Equal((short)4, await StatusAsync(db, id));
         });
+    }
+
+    public enum PreparationCase { Recover, Exhaust, Stop, Deadline, ExpiredLease, Permanent }
+
+    [Theory]
+    [InlineData(PreparationCase.Recover, 2, 2)]
+    [InlineData(PreparationCase.Exhaust, 2, 3)]
+    [InlineData(PreparationCase.Stop, 1, 0)]
+    [InlineData(PreparationCase.Deadline, 1, 3)]
+    [InlineData(PreparationCase.ExpiredLease, 2, 1)]
+    [InlineData(PreparationCase.Permanent, 1, 3)]
+    public async Task PreparationFailure_OnlyRetriesRecoverableReadsWithinOriginalBudget(
+        PreparationCase scenario, int reads, short status)
+    {
+        await WithJobAsync(async (store, id, _, _) =>
+        {
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(Token);
+            var clock = new DeliveryClock();
+            await using var blocker = await store.Database.BeginTransactionAsync(Token);
+            // The claim only touches jobs. PostgreSQL will reject the eligibility read with 55P03.
+            await store.Database.ExecuteSqlRawAsync("LOCK TABLE \"AspNetUsers\" IN ACCESS EXCLUSIVE MODE", Token);
+            var probe = new PreparationProbe(scenario, async () =>
+            {
+                if (scenario == PreparationCase.Stop)
+                    stop.Cancel();
+                if (scenario == PreparationCase.Deadline)
+                    clock.Expire();
+                if (scenario == PreparationCase.ExpiredLease)
+                    await store.Database.ExecuteSqlInterpolatedAsync($"""
+                        UPDATE "ConfirmationEmailJobs" SET "LockedUntilUtc" = now() WHERE "UserId" = {id}
+                        """, Token);
+                if (scenario != PreparationCase.Exhaust)
+                    await blocker.CommitAsync(Token);
+            });
+            await using var factory = new PostgreSqlApiFactory(store.Database.GetConnectionString()!);
+            await using var host = factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+            {
+                services.AddSingleton<TimeProvider>(clock);
+                services.ConfigureDbContext<ApplicationDbContext>(options => options.AddInterceptors(probe));
+            }));
+            using var worker = host.Services.CreateScope();
+            var db = worker.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            await db.Database.OpenConnectionAsync(Token);
+            await db.Database.ExecuteSqlRawAsync("SET lock_timeout = '250ms'", Token);
+            var processor = worker.ServiceProvider.GetRequiredService<ConfirmationEmailJobProcessor>();
+            Assert.True(await processor.ProcessNextAsync(Lease, stop.Token));
+            if (scenario == PreparationCase.Exhaust)
+                await blocker.RollbackAsync(Token);
+
+            Assert.Equal(reads, probe.Reads);
+            Assert.Equal(1, clock.Budgets);
+            Assert.Equal(scenario == PreparationCase.Permanent ? "22012" : "55P03", probe.FirstError);
+            var sends = scenario == PreparationCase.Recover ? 1 : 0;
+            Assert.Equal(sends, Sender(worker).Messages.Count);
+            Assert.Empty(db.ChangeTracker.Entries());
+            Assert.True(await store.Database.SqlQuery<bool>($"""
+                SELECT ("Status" = {status} AND "AttemptCount" = {sends}
+                    AND ("CompletedAtUtc" IS NOT NULL) = ({status} IN (2, 3))
+                    AND ("LockId" IS NOT NULL) = ({status} = 1)
+                    AND ({status} <> 3 OR "FailureCode" = 'TransientFailure')
+                    AND (SELECT count(*) FROM "ConfirmationEmailAttempts" a WHERE a."JobId" = j."Id") = {sends})
+                    AS "Value" FROM "ConfirmationEmailJobs" j WHERE "UserId" = {id}
+                """).SingleAsync(Token));
+
+            if (scenario == PreparationCase.Exhaust)
+            {
+                var email = await store.Users.Where(u => u.Id == id).Select(u => u.Email!).SingleAsync(Token);
+                var scheduler = worker.ServiceProvider.GetRequiredService<IConfirmationEmailScheduler>();
+                Assert.True((await scheduler.ScheduleResendAsync(email, Token)).IsSuccess);
+                Assert.True(await processor.ProcessNextAsync(Lease, Token));
+                Assert.Equal(id, Assert.Single(Sender(worker).Messages).UserId);
+            }
+        });
+    }
+
+    private sealed class PreparationProbe(PreparationCase scenario, Func<Task> afterFailure) : DbCommandInterceptor
+    {
+        public int Reads { get; private set; }
+        public string? FirstError { get; private set; }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("JOIN \"AspNetUsers\"", StringComparison.Ordinal))
+            {
+                Reads++;
+                if (scenario == PreparationCase.Permanent)
+                    command.CommandText = "SELECT 1 / 0";
+            }
+            return ValueTask.FromResult(result);
+        }
+
+        public override Task CommandFailedAsync(DbCommand command, CommandErrorEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            if (Reads != 1 || eventData.Exception is not Npgsql.PostgresException error)
+                return Task.CompletedTask;
+            FirstError = error.SqlState;
+            return afterFailure();
+        }
+    }
+
+    private sealed class DeliveryClock : TimeProvider
+    {
+        private Action? expire;
+        public int Budgets { get; private set; }
+        public void Expire() => expire!();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            if (dueTime == TimeSpan.FromSeconds(30))
+            {
+                Budgets++;
+                expire = () => callback(state);
+            }
+            return base.CreateTimer(callback, state, dueTime, period);
+        }
     }
 
     [Fact]
