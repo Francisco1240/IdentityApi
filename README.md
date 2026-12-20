@@ -391,6 +391,19 @@ The API image runs as the official non-root APP_UID. Compose publishes ports onl
 
 The local PostgreSQL role created by the official image is administrative. Production requires separate least-privilege runtime and migration accounts. GSS encryption is disabled only for the local/test password-authentication connections; this does not configure or disable TLS.
 
+## Phase 5 — internal user and global role administration
+
+Only trusted in-process code can invoke the new Mediator requests. There are no administrative routes, administrative credentials or default grants. The requests do not authenticate a caller. Never forward untrusted requests to them without authorization.
+
+- `GetUsersQuery`, `GetUserByIdQuery`, `GetRolesQuery`, `GetRoleByIdQuery` and `GetUsersByRoleQuery` return projected DTOs without hashes, stamps or tokens. Email is personal data. Do not log DTOs or commands.
+- Pages start at 1, default to 20 items and accept 1–100. Offset overflow is rejected. Ordering uses normalized email or role name followed by ID. Counts and items are separate reads under READ COMMITTED. Concurrent changes can shift page boundaries. User detail includes all current roles.
+- `CreateRoleCommand`, `RenameRoleCommand` and `DeleteRoleCommand` use RoleManager. Names are trimmed, free of control characters and limited to 256 UTF-16 units before and after Identity normalization. The unique normalized index arbitrates concurrent creation. A rename uses Identity optimistic concurrency. Deletion locks the role and refuses to cascade through memberships or claims.
+- `AssignRoleCommand` and `RevokeRoleCommand` address users and roles by GUID. Membership changes lock the role before the user, then use UserManager on the same database transaction. Repeating the requested state succeeds without updating the user. Only confirmed users with a password and no registration expiry may receive roles. Removal remains available for inactive users.
+
+Use a clean scoped context for each command. Unrelated pending writes cause a conflict. Failed operations return stable application errors. A lost commit reply can still leave a committed change. Reconcile current state before repeating a write. Registration and email delivery remain separate.
+
+Before exposing administration, implement authentication and authorization, protected roles, delegation boundaries, self-escalation and last-administrator protection, actor auditing, revocation of stale privileges and HTTP version preconditions. Role names alone confer no administrative authority. All memberships are global, without product or tenant isolation.
+
 ## Tests and CI
 
 ```sh
@@ -399,7 +412,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The suite has 201 Docker-free cases and 84 PostgreSQL cases. Selected areas are listed below.
+The suite has 202 Docker-free cases and 89 PostgreSQL cases. Selected areas are listed below.
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |

@@ -16,6 +16,9 @@ public sealed class MediatorCompositionTests
         services.AddScoped<IUserRegistrationService, RegistrationStub>();
         services.AddScoped<IConfirmationEmailScheduler, SchedulerStub>();
         services.AddScoped<IAccountActivationService, ConfirmationStub>();
+        // Validate the full handler graph. Registration must never resolve administration.
+        services.AddScoped<IUserAdministration>(_ => throw new InvalidOperationException());
+        services.AddScoped<IRoleAdministration>(_ => throw new InvalidOperationException());
         using var provider = services.BuildServiceProvider(new ServiceProviderOptions
         {
             ValidateScopes = true,

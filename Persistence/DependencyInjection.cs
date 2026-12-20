@@ -74,6 +74,8 @@ namespace Persistence
             // Replace only password validation, retaining Identity's native password hasher.
             services.Replace(ServiceDescriptor.Scoped<IPasswordValidator<ApplicationUser>, PasswordLengthValidator>());
             services.AddScoped<IUserRegistrationService, UserRegistrationService>();
+            services.AddScoped<IUserAdministration, UserAdministration>();
+            services.AddScoped<IRoleAdministration, RoleAdministration>();
             services.AddScoped<IAccountActivationService, AccountActivationService>();
             services.AddScoped<IConfirmationEmailDelivery, ConfirmationEmailDelivery>();
             services.AddScoped<ConfirmationEmailJobProcessor>();

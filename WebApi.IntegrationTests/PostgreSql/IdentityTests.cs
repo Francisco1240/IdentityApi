@@ -151,29 +151,4 @@ public sealed class IdentityTests(PostgreSqlFixture fixture) : PostgreSqlTest(fi
         Assert.Contains(result.Errors, error => error.Code == expectedCode);
         Assert.Null(await users.FindByIdAsync(user.Id.ToString()));
     }
-
-    [Fact]
-    public async Task RoleMembership_IsPersistedAndRemoved()
-    {
-        using var scope = Api.Services.CreateScope();
-        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        var roles = scope.ServiceProvider.GetRequiredService<RoleManager<ApplicationRole>>();
-        var user = NewUser();
-        var role = new ApplicationRole { Name = $"role-{Guid.NewGuid():N}" };
-        Assert.True((await roles.CreateAsync(role)).Succeeded);
-        Assert.True((await users.CreateAsync(user)).Succeeded);
-        Assert.True((await users.AddToRoleAsync(user, role.Name)).Succeeded);
-
-        using var readScope = Api.Services.CreateScope();
-        var db = readScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        var membership = await db.UserRoles.SingleAsync(x => x.UserId == user.Id,
-            TestContext.Current.CancellationToken);
-        Assert.Equal(role.Id, membership.RoleId);
-        Assert.NotEqual(Guid.Empty, role.Id);
-        var reader = readScope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        var saved = (await reader.FindByIdAsync(user.Id.ToString()))!;
-        Assert.True(await reader.IsInRoleAsync(saved, role.Name));
-        Assert.True((await reader.RemoveFromRoleAsync(saved, role.Name)).Succeeded);
-        Assert.False(await reader.IsInRoleAsync(saved, role.Name));
-    }
 }

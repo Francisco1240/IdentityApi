@@ -1,0 +1,44 @@
+using Application.Administration;
+using Domain.Shared;
+using Mediator;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace WebApi.IntegrationTests;
+
+public sealed class AdministrationValidationTests
+{
+    [Fact]
+    public async Task InvalidRequests_StopBeforeOpeningDatabase_AndNoAdministrativeActionsArePublished()
+    {
+        await using var factory = new ApiFactory();
+        using var scope = factory.Services.CreateScope();
+        var actions = scope.ServiceProvider.GetRequiredService<IActionDescriptorCollectionProvider>();
+        Assert.DoesNotContain(actions.ActionDescriptors.Items,
+            a => a.AttributeRouteInfo?.Template?.Contains("admin", StringComparison.OrdinalIgnoreCase) == true);
+
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+        var token = TestContext.Current.CancellationToken;
+        var id = Guid.NewGuid();
+        foreach (var name in new[] { null, " ", "a\0b", "a\nb", new string('x', 257), "\ud800" })
+        {
+            Invalid(await sender.Send(new CreateRoleCommand(name), token), AdministrationErrors.InvalidName);
+            Invalid(await sender.Send(new RenameRoleCommand(id, name), token), AdministrationErrors.InvalidName);
+        }
+
+        Invalid(await sender.Send(new GetRolesQuery(0), token), AdministrationErrors.InvalidPage);
+        Invalid(await sender.Send(new GetUsersByRoleQuery(id, 1, 101), token), AdministrationErrors.InvalidPage);
+        Invalid(await sender.Send(new GetUsersQuery(int.MaxValue, 100), token), AdministrationErrors.InvalidPage);
+        Invalid(await sender.Send(new GetUsersQuery(1, 0), token), AdministrationErrors.InvalidPage);
+        Invalid(await sender.Send(new GetUserByIdQuery(Guid.Empty), token), AdministrationErrors.InvalidId);
+        Invalid(await sender.Send(new GetRoleByIdQuery(Guid.Empty), token), AdministrationErrors.InvalidId);
+        Invalid(await sender.Send(new DeleteRoleCommand(Guid.Empty), token), AdministrationErrors.InvalidId);
+        Invalid(await sender.Send(new AssignRoleCommand(id, Guid.Empty), token), AdministrationErrors.InvalidId);
+        Invalid(await sender.Send(new RevokeRoleCommand(Guid.Empty, id), token), AdministrationErrors.InvalidId);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await sender.Send(new GetRolesQuery(), new CancellationToken(true)));
+    }
+
+    private static void Invalid(Result result, Error expected) =>
+        Assert.Equal(expected, Assert.Single(Assert.IsAssignableFrom<IValidationResult>(result).Errors));
+}
