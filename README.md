@@ -54,7 +54,7 @@ Send only `{"email":"person@example.test"}` as JSON over HTTPS. Unknown members,
 | 500 | Unexpected failure or `Registration.Failed`. The client receives generic ProblemDetails. |
 | 503 | Scheduling unavailable or queue full. Both conditions return the same sanitized ProblemDetails. |
 
-Responses use `Cache-Control: no-store`. The controller maps `Registration.AccountAlreadyExists` to the same 204 as success. Keep access restricted while timing and delivery protections are pending.
+Responses use `Cache-Control: no-store`. The controller maps `Registration.AccountAlreadyExists` to the same 204 as success. Keep access restricted pending the [specialist timing review](#secure-deployment-checks-phase-4564).
 
 ## User request limits (Phase 4.5.1)
 
@@ -74,6 +74,8 @@ All three routes can return sanitized `application/problem+json` with `Cache-Con
 - **429** (`Request.RateLimitExceeded`) when admission fails. IP rejections include `Retry-After` in whole seconds, using the full window if no estimate is available. Concurrency rejections omit the header.
 
 Limits are local to each process and reset on restart. IPv4-mapped IPv6 peers share the IPv4 quota. Missing peer addresses share one partition per route. The limiter reads only `Connection.RemoteIpAddress`. Behind a load balancer, clients may share the balancer's quota until trusted forwarding is configured. Monitor the ASP.NET Core rate limiting meter and tune limits under representative load.
+
+Each replica has its own HTTP windows and concurrency permits. With two replicas, a client reaching both can consume up to two registration allowances in one window. Rolling restarts can replenish permits. If the deployment requires a single HTTP budget, enforce it at a shared ingress and keep the local safeguards. PostgreSQL already enforces recipient cooldowns, delivery quotas, the global SMTP budget and active job capacity across replicas sharing the same database, policy and recipient key.
 
 ### Trusted reverse proxies
 
@@ -105,7 +107,7 @@ The equivalent environment settings include `ForwardedHeaders__Enabled=true` and
 3. **4.5.3 — Transactional email scheduling** (producer implemented). Persist the registration and its activation job atomically. Deploy jointly with 4.5.4.
 4. **4.5.4 — Background delivery** (implemented). Each instance processes one job at a time using recoverable PostgreSQL reservations.
 5. **4.5.5 — Delivery safeguards.** Persistent attempt history, recipient cooldowns, shared SMTP budgets, bounded retries, recovery of uncertain deliveries, global queue capacity, retention and delivery metrics are active.
-6. **4.5.6 — Deployment checks.** Verify trusted proxies, telemetry, load and residual timing differences.
+6. **4.5.6 — Deployment checks.** Local integration, privacy and load checks completed. Specialist timing assessment remains mandatory before public exposure or commercialization.
 7. **4.5.7 — Recovery and release verification.** Exercise restarts and concurrency and document delivery guarantees.
 
 ## Account activation (Phase 4.5.2)
@@ -494,6 +496,29 @@ EF Core's default `SaveChangesFailed` log includes the exception twice, as an ob
 
 The PostgreSQL regression test forces an activation write to fail and checks rollback, the HTTP response, structured logs and spans in process. Verify the deployed OTLP receiver and its retention and access controls separately.
 
+## Secure deployment checks (Phase 4.5.6.4)
+
+**Pending release requirement — specialist timing assessment.** Keep registration, resend and activation restricted until a specialist has assessed timing side channels and any findings have been addressed and rechecked. Complete this review before either public exposure or commercialization. Uniform responses and aggregate performance measurements do not establish resistance to account enumeration. SMTP runs asynchronously, but Identity validation, database writes and lock waits can still vary. The local benchmarks measured aggregate performance and cannot establish indistinguishability between account states.
+
+1. Use Production, review outstanding migrations and follow the [coordinated cutover](#coordinated-cutover). Protect database, SMTP and HMAC secrets. Share an encrypted, backed-up Data Protection key ring only within the environment.
+2. Verify [trusted reverse proxies](#trusted-reverse-proxies), TLS termination, allowed hosts and restricted backend access. Check that untrusted headers cannot change the client quota or scheme. Confirm the external HTTPS URL does not redirect repeatedly.
+3. With synthetic accounts, register through one replica and activate through another. Check that replay fails and suppressed resends create no extra delivery. Verify empty 204 responses with `Cache-Control: no-store` and no recipient-specific retry hints. Check local 429 responses and health endpoints separately.
+4. Inspect final logs, traces and metrics after ingress and collector processing. Verify that request and credential data stay private and that correlation, HTTP status and delivery diagnostics remain usable. Repeat after changing the proxy, agent or collector.
+
+### Local validation results
+
+The Phase 4.5.6.4 Release build completed without warnings or errors. All 271 tests passed. EF Core reported no pending model changes and `git diff --check` passed.
+
+Two Kestrel replicas behind a temporary reverse proxy shared a disposable PostgreSQL database. The local SMTP server accepted one activation message. The second replica activated the account, and the first rejected link reuse. Duplicate registration and suppressed resends returned empty 204 responses without generating another delivery. Forged forwarding headers failed to bypass the IP limit. Health checks remained available during throttling.
+
+The final check found none of the synthetic sensitive markers in Serilog output or the 38 OTLP batches inspected. The receiver retained HTTP route templates, status codes, delivery metrics and rate limiting metrics. These results apply to the local configuration tested.
+
+### Transaction contention and capacity
+
+The producer lock serializes admission across all replicas. Adding API processes does not remove this bottleneck. Monitor PostgreSQL lock waits alongside request latency, 429/503 rates, queue occupancy and the age of pending work. Preserve atomic admission when investigating slowdowns.
+
+Phase 4.5.6.3 used two local Kestrel processes and PostgreSQL 18.7. In 6,048 measured resend requests against already queued work, the capacity check averaged under 0.5 ms in each run at 4,000, 4,750 and 5,000 active jobs. With eight concurrent requests at 80–95% occupancy, the advisory lock statement averaged about 31–38 ms. At 100%, early 503 responses did less work. Admission resumed when workers released slots. These local figures describe this workload only. The benchmark raised HTTP window limits after testing the defaults separately.
+
 ## Health and production limitations
 
 **HTTP diagnostics.** Local checks correlated error responses with Serilog and OpenTelemetry using TestServer. The Kestrel registration checks found no submitted credentials, confirmation tokens or user IDs in responses, captured logs or traces. Before deployment, verify redaction across the deployed host, reverse proxies, other logging scopes and the OTLP collector. Restrict access to diagnostics and set retention limits.
@@ -502,9 +527,7 @@ The PostgreSQL regression test forces an activation write to fail and checks rol
 
 Registration and resend persist work without waiting for SMTP. Recipient and shared budgets count durable SMTP authorizations. Monitor queue saturation, cleanup failures and unresolved attempts.
 
-**Account enumeration and abuse.** IP and concurrency limits reduce request volume. Database lookups and writes can still produce timing differences. Measure those differences before exposure and enforce recipient cooldowns and delivery quotas without logging addresses.
-
-**Activation links.** The frontend is still pending. Use HTTPS and keep fragments and request bodies out of analytics, proxy logs and traces. Measure timing differences between invalid links and missing accounts before public exposure.
+**Activation links.** The frontend is still pending. Use HTTPS and keep fragments and request bodies out of analytics, proxy logs and traces. Include invalid links and missing accounts in the specialist review.
 
 Delivery metrics work independently of HTTP traces. Local validation inspected OTLP traces and metrics received over HTTP/protobuf from Kestrel behind a temporary reverse proxy. External instrumentation agents, proxy access logs and collector processors can capture or reintroduce addresses, headers and URLs outside IdentityApi's sanitization. Inspect the final data at the destination after deployment and whenever those components change.
 
