@@ -12,7 +12,7 @@ using Outcome = Application.Abstractions.Email.ConfirmationEmailDeliveryOutcome;
 namespace WebApi.IntegrationTests.PostgreSql;
 
 [Collection("PostgreSql"), Trait("Category", "PostgreSql")]
-public sealed class CommitRecoveryTests(PostgreSqlFixture fixture)
+public sealed class CommitRecoveryTests(PostgreSqlFixture fixture) : PostgreSqlTest(fixture)
 {
     private static CancellationToken Token => TestContext.Current.CancellationToken;
     private static readonly TimeSpan Lease = TimeSpan.FromSeconds(90);
@@ -44,112 +44,104 @@ public sealed class CommitRecoveryTests(PostgreSqlFixture fixture)
     [InlineData(Step.Complete, true)]
     public async Task DisconnectAtCommit_ReconcilesUsingIndependentConnection(Step step, bool lostReply)
     {
-        using var observer = fixture.Services.CreateScope();
+        using var observer = Api.Services.CreateScope();
         var read = observer.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         await read.Database.OpenConnectionAsync(Token);
-        try
+        var code = step == Step.Register ? null : await PrepareAsync(step, email);
+        var before = await read.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Email == email, Token);
+        var jobs = Jobs(read);
+        var previous = await jobs.SingleOrDefaultAsync(Token);
+        using (var request = Api.Services.CreateScope())
         {
-            var code = step == Step.Register ? null : await PrepareAsync(step, email);
-            var before = await read.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Email == email, Token);
-            var jobs = Jobs(read);
-            var previous = await jobs.SingleOrDefaultAsync(Token);
-            using (var request = fixture.Services.CreateScope())
+            var services = request.ServiceProvider;
+            var db = services.GetRequiredService<ApplicationDbContext>();
+            async Task InterruptAsync()
             {
-                var services = request.ServiceProvider;
-                var db = services.GetRequiredService<ApplicationDbContext>();
-                async Task InterruptAsync()
+                if (step is Step.Register or Step.Renew)
                 {
-                    if (step is Step.Register or Step.Renew)
-                    {
-                        var result = await services.GetRequiredService<IUserRegistrationService>().RegisterAsync(email, Token);
-                        Assert.Equal(ConfirmationEmailErrors.SchedulingUnavailable, result.Error);
-                        return;
-                    }
-
-                    var error = await Record.ExceptionAsync(async () =>
-                    {
-                        if (step == Step.Activate)
-                            await services.GetRequiredService<IAccountActivationService>()
-                                .ActivateAsync(before!.Id, code!, Password, Token);
-                        else
-                            await services.GetRequiredService<ConfirmationEmailJobProcessor>().ProcessNextAsync(Lease, Token);
-                    });
-                    AssertDatabaseFailure(error);
+                    var result = await services.GetRequiredService<IUserRegistrationService>().RegisterAsync(email, Token);
+                    Assert.Equal(ConfirmationEmailErrors.SchedulingUnavailable, result.Error);
+                    return;
                 }
 
-                if (lostReply)
+                var error = await Record.ExceptionAsync(async () =>
                 {
-                    // The worker commits its claim first, then authorization, then completion.
-                    var commit = step switch { Step.Activate => 0, Step.Authorize => 2, Step.Complete => 3, _ => 1 };
-                    await LostCommitReply.RunAsync(db, commit, InterruptAsync, Token);
-                }
-                else
-                    await TerminateBeforeCommitAsync(read, db, step, InterruptAsync);
-
-                Assert.Equal(step == Step.Complete ? 1 : 0, Sender(services).Messages.Count);
+                    if (step == Step.Activate)
+                        await services.GetRequiredService<IAccountActivationService>()
+                            .ActivateAsync(before!.Id, code!, Password, Token);
+                    else
+                        await services.GetRequiredService<ConfirmationEmailJobProcessor>().ProcessNextAsync(Lease, Token);
+                });
+                AssertDatabaseFailure(error);
             }
 
-            var after = await read.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Email == email, Token);
-            if (step == Step.Register && !lostReply)
+            if (lostReply)
+                await LostCommitReply.RunAsync(db, () => InterruptCommitAsync(read, db, step, true, InterruptAsync), Token);
+            else
             {
-                Assert.Null(after);
-                Assert.Empty(await jobs.ToListAsync(Token));
-                return;
+                await db.Database.OpenConnectionAsync(Token);
+                await InterruptCommitAsync(read, db, step, false, InterruptAsync);
             }
 
-            Assert.NotNull(after);
-            if (before != null)
-            {
-                Assert.Equal(before.Id, after.Id);
-                if (lostReply && step is Step.Renew or Step.Activate)
-                {
-                    Assert.NotEqual(before.SecurityStamp, after.SecurityStamp);
-                    Assert.NotEqual(before.ConcurrencyStamp, after.ConcurrencyStamp);
-                }
-                else
-                {
-                    Assert.Equal(before.SecurityStamp, after.SecurityStamp);
-                    Assert.Equal(before.ConcurrencyStamp, after.ConcurrencyStamp);
-                    Assert.Equal(before.RegistrationExpiresAtUtc, after.RegistrationExpiresAtUtc);
-                }
-            }
+            Assert.Equal(step == Step.Complete ? 1 : 0, Sender(services).Messages.Count);
+        }
 
-            Assert.Equal(step == Step.Activate && lostReply, after.EmailConfirmed);
-            if (after.EmailConfirmed)
+        var after = await read.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Email == email, Token);
+        if (step == Step.Register && !lostReply)
+        {
+            Assert.Null(after);
+            Assert.Empty(await jobs.ToListAsync(Token));
+            return;
+        }
+
+        Assert.NotNull(after);
+        if (before != null)
+        {
+            Assert.Equal(before.Id, after.Id);
+            if (lostReply && step is Step.Renew or Step.Activate)
             {
-                Assert.Null(after.RegistrationExpiresAtUtc);
-                Assert.True(await observer.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>()
-                    .CheckPasswordAsync(after, Password));
+                Assert.NotEqual(before.SecurityStamp, after.SecurityStamp);
+                Assert.NotEqual(before.ConcurrencyStamp, after.ConcurrencyStamp);
             }
             else
             {
-                Assert.Null(after.PasswordHash);
-                Assert.Equal(step != Step.Renew || lostReply, after.RegistrationExpiresAtUtc > DateTimeOffset.UtcNow);
+                Assert.Equal(before.SecurityStamp, after.SecurityStamp);
+                Assert.Equal(before.ConcurrencyStamp, after.ConcurrencyStamp);
+                Assert.Equal(before.RegistrationExpiresAtUtc, after.RegistrationExpiresAtUtc);
             }
+        }
 
-            var all = await jobs.ToListAsync(Token);
-            if (step == Step.Renew && lostReply)
-            {
-                var old = Assert.Single(all, j => j.Id == previous!.Id);
-                Assert.Equal(Status.Cancelled, old.Status);
-                Assert.NotNull(old.CompletedAtUtc);
-                all.Remove(old);
-            }
-            var job = Assert.Single(all);
-            if (previous != null && !(step == Step.Renew && lostReply))
-                Assert.Equal(previous.Id, job.Id);
-            if (step is Step.Register or Step.Renew)
-            {
-                Assert.Equal(Status.Pending, job.Status);
-                if (lostReply)
-                    Assert.Equal(after.RegistrationExpiresAtUtc, job.RegistrationExpiresAtUtc);
-            }
-            await CheckDeliveryAsync(read, job, step, lostReply);
-        }
-        finally
+        Assert.Equal(step == Step.Activate && lostReply, after.EmailConfirmed);
+        if (after.EmailConfirmed)
         {
-            await CleanupAsync(read);
+            Assert.Null(after.RegistrationExpiresAtUtc);
+            Assert.True(await observer.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>()
+                .CheckPasswordAsync(after, Password));
         }
+        else
+        {
+            Assert.Null(after.PasswordHash);
+            Assert.Equal(step != Step.Renew || lostReply, after.RegistrationExpiresAtUtc > DateTimeOffset.UtcNow);
+        }
+
+        var all = await jobs.ToListAsync(Token);
+        if (step == Step.Renew && lostReply)
+        {
+            var old = Assert.Single(all, j => j.Id == previous!.Id);
+            Assert.Equal(Status.Cancelled, old.Status);
+            Assert.NotNull(old.CompletedAtUtc);
+            all.Remove(old);
+        }
+        var job = Assert.Single(all);
+        if (previous != null && !(step == Step.Renew && lostReply))
+            Assert.Equal(previous.Id, job.Id);
+        if (step is Step.Register or Step.Renew)
+        {
+            Assert.Equal(Status.Pending, job.Status);
+            if (lostReply)
+                Assert.Equal(after.RegistrationExpiresAtUtc, job.RegistrationExpiresAtUtc);
+        }
+        await CheckDeliveryAsync(read, job, step, lostReply);
     }
 
     private static void AssertDatabaseFailure(Exception? error)
@@ -163,80 +155,72 @@ public sealed class CommitRecoveryTests(PostgreSqlFixture fixture)
     [Fact]
     public async Task OutageAfterSmtpAcceptance_SpansMultipleBudgets_RecoversWithoutResending()
     {
-        using var observer = fixture.Services.CreateScope();
+        using var observer = Api.Services.CreateScope();
         var read = observer.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var other = $"offline-{email}";
         var expired = $"expired-{email}";
+        await PrepareAsync(Step.Authorize, email);
+        var job = await Jobs(read).SingleAsync(Token);
+        await PrepareAsync(Step.Renew, expired);
+        var old = await read.Users.AsNoTracking().SingleAsync(u => u.Email == expired, Token);
+        var oldJob = await Jobs(read, expired).SingleAsync(Token);
+        using var worker = Api.Services.CreateScope();
+        var sender = Sender(worker.ServiceProvider);
+        sender.OnSend = async ct =>
+        {
+            await Database.PauseDatabaseAsync(ct);
+            return Outcome.Accepted;
+        };
         try
         {
-            await PrepareAsync(Step.Authorize, email);
-            var job = await Jobs(read).SingleAsync(Token);
-            await PrepareAsync(Step.Renew, expired);
-            var old = await read.Users.AsNoTracking().SingleAsync(u => u.Email == expired, Token);
-            var oldJob = await Jobs(read, expired).SingleAsync(Token);
-            using var worker = fixture.Services.CreateScope();
-            var sender = Sender(worker.ServiceProvider);
-            sender.OnSend = async ct =>
-            {
-                await fixture.PauseDatabaseAsync(ct);
-                return Outcome.Accepted;
-            };
-            try
-            {
-                var processor = worker.ServiceProvider.GetRequiredService<ConfirmationEmailJobProcessor>();
-                var failure = await Record.ExceptionAsync(() => processor.ProcessNextAsync(Lease, Token));
-                Assert.True(failure is OperationCanceledException or NpgsqlException);
-                var link = Assert.Single(sender.Messages);
-                Assert.Equal(email, link.Recipient);
+            var processor = worker.ServiceProvider.GetRequiredService<ConfirmationEmailJobProcessor>();
+            var failure = await Record.ExceptionAsync(() => processor.ProcessNextAsync(Lease, Token));
+            Assert.True(failure is OperationCanceledException or NpgsqlException);
+            var link = Assert.Single(sender.Messages);
+            Assert.Equal(email, link.Recipient);
 
-                // Exceed the result write deadline and several independent connection timeouts.
-                foreach (var address in new[] { other, expired })
-                {
-                    using var request = fixture.Services.CreateScope();
-                    var services = request.ServiceProvider;
-                    services.GetRequiredService<ApplicationDbContext>().Database.SetConnectionString(
-                        new NpgsqlConnectionStringBuilder(read.Database.GetConnectionString())
-                        {
-                            Pooling = false, Timeout = 2
-                        }.ConnectionString);
-                    var result = await services.GetRequiredService<IUserRegistrationService>().RegisterAsync(address, Token);
-                    Assert.Equal(ConfirmationEmailErrors.SchedulingUnavailable, result.Error);
-                    AssertDatabaseFailure(await Record.ExceptionAsync(() => services
-                        .GetRequiredService<IAccountActivationService>().ActivateAsync(link.UserId, link.Code, Password, Token)));
-                    AssertDatabaseFailure(await Record.ExceptionAsync(() => services
-                        .GetRequiredService<ConfirmationEmailJobProcessor>().ProcessNextAsync(Lease, Token)));
-                    Assert.Empty(Sender(services).Messages);
-                }
-            }
-            finally
+            // Exceed the result write deadline and several independent connection timeouts.
+            foreach (var address in new[] { other, expired })
             {
-                using var recovery = new CancellationTokenSource(TimeSpan.FromMinutes(1));
-                await fixture.UnpauseDatabaseAsync(recovery.Token);
+                using var request = Api.Services.CreateScope();
+                var services = request.ServiceProvider;
+                services.GetRequiredService<ApplicationDbContext>().Database.SetConnectionString(
+                    new NpgsqlConnectionStringBuilder(read.Database.GetConnectionString())
+                    {
+                        Pooling = false, Timeout = 2
+                    }.ConnectionString);
+                var result = await services.GetRequiredService<IUserRegistrationService>().RegisterAsync(address, Token);
+                Assert.Equal(ConfirmationEmailErrors.SchedulingUnavailable, result.Error);
+                AssertDatabaseFailure(await Record.ExceptionAsync(() => services
+                    .GetRequiredService<IAccountActivationService>().ActivateAsync(link.UserId, link.Code, Password, Token)));
+                AssertDatabaseFailure(await Record.ExceptionAsync(() => services
+                    .GetRequiredService<ConfirmationEmailJobProcessor>().ProcessNextAsync(Lease, Token)));
+                Assert.Empty(Sender(services).Messages);
             }
-
-            Assert.False(await read.Users.AnyAsync(u => u.Email == other, Token));
-            var unchanged = await read.Users.AsNoTracking().SingleAsync(u => u.Email == expired, Token);
-            Assert.Equal(old.SecurityStamp, unchanged.SecurityStamp);
-            Assert.Equal(old.RegistrationExpiresAtUtc, unchanged.RegistrationExpiresAtUtc);
-            Assert.Equal(oldJob, await Jobs(read, expired).SingleAsync(Token));
-            // Remove the unrelated pending job before advancing the original lease.
-            await read.Users.Where(u => u.Email == expired).ExecuteDeleteAsync(Token);
-            var pending = await read.Users.AsNoTracking().SingleAsync(u => u.Email == email, Token);
-            Assert.Null(pending.PasswordHash);
-            Assert.False(pending.EmailConfirmed);
-            var current = await Jobs(read).SingleAsync(Token);
-            Assert.Equal(job.Id, current.Id);
-            await CheckDeliveryAsync(read, current, Step.Complete, lostReply: false);
-            var accepted = Assert.Single(sender.Messages);
-            var activated = await observer.ServiceProvider.GetRequiredService<IAccountActivationService>()
-                .ActivateAsync(accepted.UserId, accepted.Code, Password, Token);
-            Assert.True(activated.IsSuccess);
         }
         finally
         {
-            await CleanupAsync(read);
-            await read.Users.Where(u => u.Email == other || u.Email == expired).ExecuteDeleteAsync(CancellationToken.None);
+            using var recovery = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+            await Database.UnpauseDatabaseAsync(recovery.Token);
         }
+
+        Assert.False(await read.Users.AnyAsync(u => u.Email == other, Token));
+        var unchanged = await read.Users.AsNoTracking().SingleAsync(u => u.Email == expired, Token);
+        Assert.Equal(old.SecurityStamp, unchanged.SecurityStamp);
+        Assert.Equal(old.RegistrationExpiresAtUtc, unchanged.RegistrationExpiresAtUtc);
+        Assert.Equal(oldJob, await Jobs(read, expired).SingleAsync(Token));
+        // Remove the unrelated pending job before advancing the original lease.
+        await read.Users.Where(u => u.Email == expired).ExecuteDeleteAsync(Token);
+        var pending = await read.Users.AsNoTracking().SingleAsync(u => u.Email == email, Token);
+        Assert.Null(pending.PasswordHash);
+        Assert.False(pending.EmailConfirmed);
+        var current = await Jobs(read).SingleAsync(Token);
+        Assert.Equal(job.Id, current.Id);
+        await CheckDeliveryAsync(read, current, Step.Complete, lostReply: false);
+        var accepted = Assert.Single(sender.Messages);
+        var activated = await observer.ServiceProvider.GetRequiredService<IAccountActivationService>()
+            .ActivateAsync(accepted.UserId, accepted.Code, Password, Token);
+        Assert.True(activated.IsSuccess);
     }
 
     private async Task CheckDeliveryAsync(ApplicationDbContext read, Job job, Step step, bool lostReply)
@@ -268,7 +252,7 @@ public sealed class CommitRecoveryTests(PostgreSqlFixture fixture)
             await read.Database.ExecuteSqlInterpolatedAsync($"""
                 UPDATE "ConfirmationEmailJobs" SET "LockedUntilUtc" = now() WHERE "Id" = {job.Id}
                 """, Token);
-        using var recovery = fixture.Services.CreateScope();
+        using var recovery = Api.Services.CreateScope();
         var services = recovery.ServiceProvider;
         Assert.Equal(!sent, await services.GetRequiredService<ConfirmationEmailJobProcessor>().ProcessNextAsync(Lease, Token));
         Assert.Equal(authorized ? 0 : 1, Sender(services).Messages.Count);
@@ -281,7 +265,7 @@ public sealed class CommitRecoveryTests(PostgreSqlFixture fixture)
 
     private async Task<string?> PrepareAsync(Step step, string address)
     {
-        using var setup = fixture.Services.CreateScope();
+        using var setup = Api.Services.CreateScope();
         var services = setup.ServiceProvider;
         var result = await services.GetRequiredService<IUserRegistrationService>().RegisterAsync(address, Token);
         Assert.True(result.IsSuccess);
@@ -300,21 +284,11 @@ public sealed class CommitRecoveryTests(PostgreSqlFixture fixture)
     private static RecordingEmailSender Sender(IServiceProvider services) =>
         Assert.IsType<RecordingEmailSender>(services.GetRequiredService<IConfirmationEmailSender>());
 
-    private async Task CleanupAsync(ApplicationDbContext db)
+    private static async Task InterruptCommitAsync(ApplicationDbContext control, ApplicationDbContext db,
+        Step step, bool lostReply, Func<Task> operation)
     {
-        await db.Database.ExecuteSqlInterpolatedAsync($"""
-            DELETE FROM "ConfirmationEmailAttempts" a USING "ConfirmationEmailJobs" j, "AspNetUsers" u
-            WHERE a."JobId" = j."Id" AND j."UserId" = u."Id" AND u."Email" = {email}
-            """, CancellationToken.None);
-        await db.Users.Where(u => u.Email == email).ExecuteDeleteAsync(CancellationToken.None);
-    }
-
-    private static async Task TerminateBeforeCommitAsync(ApplicationDbContext control, ApplicationDbContext db,
-        Step step, Func<Task> operation)
-    {
-        // Deferred trigger runs after the writes, inside the committing transaction, even for
-        // Identity's single implicit UPDATE. Only the session under test can terminate itself.
-        await db.Database.OpenConnectionAsync(Token);
+        // Mark the target write on the connection under test. The relay suppresses the
+        // reply only at its commit, independently of earlier worker transactions.
         var pid = ((NpgsqlConnection)db.Database.GetDbConnection()).ProcessID;
         var (table, action) = step switch
         {
@@ -323,16 +297,21 @@ public sealed class CommitRecoveryTests(PostgreSqlFixture fixture)
             Step.Complete => ("ConfirmationEmailAttempts", "UPDATE"),
             _ => ("ConfirmationEmailJobs", "INSERT")
         };
+        var fault = lostReply
+            ? $"RAISE NOTICE '{LostCommitReply.Marker}'"
+            : "PERFORM pg_terminate_backend(pg_backend_pid())";
+        // The implicit activation statement must be marked before its CommandComplete.
+        var timing = lostReply && step == Step.Activate ? "IMMEDIATE" : "DEFERRED";
         var install = $"""
             CREATE FUNCTION disconnect_commit() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 IF pg_backend_pid() = {pid} THEN
-                    PERFORM pg_terminate_backend(pg_backend_pid());
+                    {fault};
                 END IF;
                 RETURN NEW;
             END; $$;
             CREATE CONSTRAINT TRIGGER disconnect_commit AFTER {action} ON "{table}"
-            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION disconnect_commit();
+            DEFERRABLE INITIALLY {timing} FOR EACH ROW EXECUTE FUNCTION disconnect_commit();
             """;
         await control.Database.ExecuteSqlRawAsync(install, Token);
         try
@@ -343,6 +322,9 @@ public sealed class CommitRecoveryTests(PostgreSqlFixture fixture)
         {
             await control.Database.ExecuteSqlRawAsync("DROP FUNCTION disconnect_commit() CASCADE", CancellationToken.None);
         }
+        if (lostReply)
+            return;
+
         Assert.False(await control.Database.SqlQuery<bool>($"""
             SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid = {pid}) AS "Value"
             """).SingleAsync(Token));

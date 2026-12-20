@@ -3,26 +3,12 @@ using Domain.Shared;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Persistence.Identity;
-using Npgsql;
 
 namespace Persistence.Email;
 
 internal sealed class ConfirmationEmailScheduler(ApplicationDbContext db, UserManager<ApplicationUser> users,
     IRecipientAvailability availability, IConfirmationEmailAdmission admission) : IConfirmationEmailScheduler
 {
-    internal static void Record(string operation, string outcome) =>
-        ConfirmationEmailMetrics.Scheduling.Add(1, new("operation", operation), new("outcome", outcome));
-
-    internal static bool IsUnavailable(Exception error)
-    {
-        for (Exception? cause = error; cause is not null; cause = cause.InnerException)
-        {
-            if (cause is NpgsqlException { IsTransient: true })
-                return true;
-        }
-        return false;
-    }
-
     public async Task<Result> ScheduleResendAsync(string email, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -32,7 +18,7 @@ internal sealed class ConfirmationEmailScheduler(ApplicationDbContext db, UserMa
             await using var transaction = await admission.TryBeginAsync(cancellationToken);
             if (transaction is null)
             {
-                Record("resend", "full");
+                ConfirmationEmailMetrics.RecordScheduling("resend", "full");
                 return Result.Failure(ConfirmationEmailErrors.SchedulingUnavailable);
             }
             // Serialize with authorization for this account. Read the history after the lock wait.
@@ -52,7 +38,7 @@ internal sealed class ConfirmationEmailScheduler(ApplicationDbContext db, UserMa
                 ON CONFLICT ("UserId") WHERE "Status" IN (0, 1) DO NOTHING
                 """, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
-            Record("resend", restriction switch
+            ConfirmationEmailMetrics.RecordScheduling("resend", restriction switch
             {
                 { Quota: true } => "suppressed_quota",
                 { Quota: false } => "suppressed_cooldown",
@@ -62,8 +48,8 @@ internal sealed class ConfirmationEmailScheduler(ApplicationDbContext db, UserMa
         }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested)
         {
-            Record("resend", "failed");
-            if (IsUnavailable(error))
+            ConfirmationEmailMetrics.RecordScheduling("resend", "failed");
+            if (PostgreSqlErrors.IsUnavailable(error))
                 return Result.Failure(ConfirmationEmailErrors.SchedulingUnavailable);
             throw;
         }

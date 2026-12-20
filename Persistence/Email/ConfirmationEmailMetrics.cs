@@ -7,7 +7,7 @@ public static class ConfirmationEmailMetrics
 {
     public const string MeterName = "IdentityApi.Activation";
     private static readonly Meter Meter = new(MeterName);
-    internal static readonly Counter<long> Scheduling = Meter.CreateCounter<long>("identity.activation.scheduling");
+    private static readonly Counter<long> Scheduling = Meter.CreateCounter<long>("identity.activation.scheduling");
     internal static readonly Counter<long> Jobs = Meter.CreateCounter<long>("identity.activation.jobs");
     internal static readonly Histogram<double> Processing = Meter.CreateHistogram<double>("identity.activation.processing", "s");
     private static readonly Counter<long> Attempts = Meter.CreateCounter<long>("identity.activation.attempts");
@@ -17,6 +17,9 @@ public static class ConfirmationEmailMetrics
     private static readonly Gauge<double> Oldest = Meter.CreateGauge<double>("identity.activation.queue.oldest_pending", "s");
     private static readonly Counter<long> Deleted = Meter.CreateCounter<long>("identity.activation.cleanup.deleted");
     private static readonly Histogram<double> Cleanup = Meter.CreateHistogram<double>("identity.activation.cleanup.duration", "s");
+
+    internal static void RecordScheduling(string operation, string outcome) =>
+        Scheduling.Add(1, new("operation", operation), new("outcome", outcome));
 
     internal static void Authorized() => Attempts.Add(1, new("outcome", "authorized"), new("reason", "none"));
 

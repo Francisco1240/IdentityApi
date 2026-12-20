@@ -180,7 +180,7 @@ public sealed class UserRegistrationServiceTests
         Assert.Equal(ConfirmationEmailErrors.SchedulingUnavailable, result.Error);
         Assert.Null(Assert.IsType<ControlledUserManager>(services.GetRequiredService<UserManager<ApplicationUser>>()).Created);
         Assert.Empty(services.GetRequiredService<ApplicationDbContext>().ChangeTracker.Entries());
-        Assert.Equal(1, metrics.Sum("scheduling", "operation=register,outcome=full"));
+        Assert.Equal(1, metrics.Sum("scheduling", "operation=register", "outcome=full"));
         Assert.Equal(0, metrics.Sum("attempts"));
     }
 

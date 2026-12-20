@@ -18,7 +18,7 @@ using Serilog.Formatting.Compact;
 namespace WebApi.IntegrationTests.PostgreSql;
 
 [Collection("PostgreSql"), Trait("Category", "PostgreSql")]
-public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
+public sealed class ActivateAccountTests(PostgreSqlFixture fixture) : PostgreSqlTest(fixture)
 {
     private const string Password = "synthetic password for activation";
     private static CancellationToken Cancellation => TestContext.Current.CancellationToken;
@@ -32,11 +32,10 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
     [Fact]
     public async Task Activation_RequiresTimeStrictlyBeforeStoredRegistrationExpiry()
     {
-        using var observer = fixture.Services.CreateScope();
+        using var observer = Api.Services.CreateScope();
         var db = observer.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var clock = new ActivationClock();
-        await using var factory = new PostgreSqlApiFactory(db.Database.GetConnectionString()!);
-        await using var host = factory.WithWebHostBuilder(builder =>
+        await using var host = Api.WithWebHostBuilder(builder =>
             builder.ConfigureTestServices(services => services.AddSingleton<TimeProvider>(clock)));
 
         // Only vary the application's eligibility clock. Keep the native token fresh.
@@ -75,7 +74,7 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
     {
         await WithAccountAsync(async (id, code) =>
         {
-            using var scope = fixture.Services.CreateScope();
+            using var scope = Api.Services.CreateScope();
             var sender = scope.ServiceProvider.GetRequiredService<ISender>();
             var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var command = new ActivateAccountCommand(id, code, Password);
@@ -87,7 +86,7 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
             var repeated = await db.Users.AsNoTracking().SingleAsync(u => u.Id == id, Cancellation);
             Assert.Equal(saved.ConcurrencyStamp, repeated.ConcurrencyStamp);
 
-            using var other = fixture.Services.CreateScope();
+            using var other = Api.Services.CreateScope();
             var users = other.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
             var current = await users.FindByIdAsync(id.ToString());
             Assert.NotNull(current);
@@ -103,7 +102,7 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
     {
         await WithAccountAsync(async (id, code) =>
         {
-            using var scope = fixture.Services.CreateScope();
+            using var scope = Api.Services.CreateScope();
             var sender = scope.ServiceProvider.GetRequiredService<ISender>();
             var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
             var other = new ApplicationUser { SecurityStamp = Guid.NewGuid().ToString() };
@@ -126,7 +125,7 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
             var barrier = new ConfirmationBarrier();
             async Task<bool> ActivateAsync(string password)
             {
-                using var scope = fixture.Services.CreateScope();
+                using var scope = Api.Services.CreateScope();
                 var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                 users.UserValidators.Add(barrier);
                 var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -141,7 +140,7 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
 
             var outcomes = await Task.WhenAll(ActivateAsync(Password), ActivateAsync(Password + "2"));
             Assert.NotEqual(outcomes[0], outcomes[1]);
-            using var read = fixture.Services.CreateScope();
+            using var read = Api.Services.CreateScope();
             var db = read.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var saved = await db.Users.AsNoTracking().SingleAsync(u => u.Id == id, Cancellation);
             Assert.True(saved.EmailConfirmed);
@@ -156,7 +155,7 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
     {
         await WithAccountAsync(async (id, code) =>
         {
-            using var scope = fixture.Services.CreateScope();
+            using var scope = Api.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var before = await db.Users.AsNoTracking().SingleAsync(u => u.Id == id, Cancellation);
             // This fixture owns the disposable database. Inject a real server error after the UPDATE.
@@ -170,7 +169,7 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
                 """, Cancellation);
             try
             {
-                using var client = fixture.CreateClient();
+                using var client = Api.CreateClient();
                 var traceId = ActivityTraceId.CreateRandom();
                 using var request = new HttpRequestMessage(HttpMethod.Post, "/api/users/activate")
                 {
@@ -186,7 +185,7 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
                 Assert.Equal(before.ConcurrencyStamp, after.ConcurrencyStamp);
                 Assert.Equal(before.RegistrationExpiresAtUtc, after.RegistrationExpiresAtUtc);
 
-                var events = fixture.Logs.Events.Where(e => e.TraceId == traceId).ToArray();
+                var events = Api.Logs.Events.Where(e => e.TraceId == traceId).ToArray();
                 var diagnostic = Assert.Single(events, e => e.Properties.ContainsKey("SqlState"));
                 Assert.Equal(LogEventLevel.Error, diagnostic.Level);
                 Assert.Null(diagnostic.Exception);
@@ -197,7 +196,7 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
                 foreach (var entry in events)
                     formatter.Format(entry, output);
 
-                var spans = fixture.Traces.Activities.Where(a => a.TraceId == traceId).ToArray();
+                var spans = Api.Traces.Activities.Where(a => a.TraceId == traceId).ToArray();
                 Assert.Contains(spans, a => a.Kind == ActivityKind.Server && a.Status == ActivityStatusCode.Error);
                 var failure = Assert.Single(spans, a => a.Source.Name == "Npgsql" &&
                     Equals(a.GetTagItem("db.response.status_code"), "P0001"));
@@ -227,26 +226,14 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
 
     private async Task WithAccountAsync(Func<Guid, string, Task> test, IServiceProvider? services = null)
     {
-        using var scope = (services ?? fixture.Services).CreateScope();
+        using var scope = (services ?? Api.Services).CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var email = $"confirm-{Guid.NewGuid():N}@example.test";
         var user = new ApplicationUser { RegistrationExpiresAtUtc = DateTimeOffset.UtcNow.AddDays(1), Email = email, UserName = email };
         Assert.True((await users.CreateAsync(user)).Succeeded);
-        try
-        {
-            var token = await users.GenerateUserTokenAsync(user, TokenOptions.DefaultProvider, "IdentityApi.AccountActivation.v1");
-            var code = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(token));
-            await test(user.Id, code);
-        }
-        finally
-        {
-            // Confirmation changes the concurrency stamp, so delete with a fresh store.
-            using var cleanup = fixture.Services.CreateScope();
-            var manager = cleanup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-            var current = await manager.FindByIdAsync(user.Id.ToString());
-            Assert.NotNull(current);
-            Assert.True((await manager.DeleteAsync(current)).Succeeded);
-        }
+        var token = await users.GenerateUserTokenAsync(user, TokenOptions.DefaultProvider, "IdentityApi.AccountActivation.v1");
+        var code = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(token));
+        await test(user.Id, code);
     }
 
     private static void AssertInvalid(Result result)

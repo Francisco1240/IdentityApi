@@ -11,7 +11,7 @@ using Persistence.Identity;
 namespace WebApi.IntegrationTests.PostgreSql;
 
 [Collection("PostgreSql"), Trait("Category", "PostgreSql")]
-public sealed class ConfirmationEmailCleanupTests(PostgreSqlFixture fixture)
+public sealed class ConfirmationEmailCleanupTests(PostgreSqlFixture fixture) : PostgreSqlTest(fixture)
 {
     private sealed class FixedClock(DateTimeOffset now) : TimeProvider
     {
@@ -24,48 +24,41 @@ public sealed class ConfirmationEmailCleanupTests(PostgreSqlFixture fixture)
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(15));
         var token = deadline.Token;
-        using var observer = fixture.Services.CreateScope();
+        using var observer = Api.Services.CreateScope();
         var db = observer.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var email = $"expiry-{Guid.NewGuid():N}@example.test";
         var expiry = DateTimeOffset.UtcNow.AddMinutes(1);
         var user = new ApplicationUser { UserName = email, Email = email, RegistrationExpiresAtUtc = expiry };
         var users = observer.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         Assert.True((await users.CreateAsync(user)).Succeeded);
-        try
-        {
-            using var producer = fixture.Services.CreateScope();
-            using var cleaner = fixture.Services.CreateScope();
-            var scheduler = producer.ServiceProvider.GetRequiredService<IConfirmationEmailScheduler>();
-            var cleanup = new PendingRegistrationCleanup(cleaner.ServiceProvider.GetRequiredService<ApplicationDbContext>(),
-                new FixedClock(expiry.AddSeconds(1)), cleaner.ServiceProvider.GetRequiredService<IOptions<RegistrationOptions>>());
+        using var producer = Api.Services.CreateScope();
+        using var cleaner = Api.Services.CreateScope();
+        var scheduler = producer.ServiceProvider.GetRequiredService<IConfirmationEmailScheduler>();
+        var cleanup = new PendingRegistrationCleanup(cleaner.ServiceProvider.GetRequiredService<ApplicationDbContext>(),
+            new FixedClock(expiry.AddSeconds(1)), cleaner.ServiceProvider.GetRequiredService<IOptions<RegistrationOptions>>());
 
-            // Allow capacity reads but pause the actual INSERT while the producer owns the user lock.
-            await using var gate = await db.Database.BeginTransactionAsync(token);
-            await db.Database.ExecuteSqlRawAsync("""LOCK TABLE "ConfirmationEmailJobs" IN SHARE MODE""", token);
-            var resend = scheduler.ScheduleResendAsync(email, token);
-            while (!await db.Database.SqlQueryRaw<bool>("""
-                SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND mode = 'RowExclusiveLock'
-                    AND relation = '"ConfirmationEmailJobs"'::regclass) AS "Value"
-                """).SingleAsync(token))
-                await Task.Delay(10, token);
+        // Allow capacity reads but pause the actual INSERT while the producer owns the user lock.
+        await using var gate = await db.Database.BeginTransactionAsync(token);
+        await db.Database.ExecuteSqlRawAsync("""LOCK TABLE "ConfirmationEmailJobs" IN SHARE MODE""", token);
+        var resend = scheduler.ScheduleResendAsync(email, token);
+        while (!await db.Database.SqlQueryRaw<bool>("""
+            SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND mode = 'RowExclusiveLock'
+                AND relation = '"ConfirmationEmailJobs"'::regclass) AS "Value"
+            """).SingleAsync(token))
+            await Task.Delay(10, token);
 
-            var deletion = cleanup.DeleteBatchAsync(token);
-            while (!await db.Database.SqlQueryRaw<bool>("""
-                SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND locktype = 'advisory'
-                    AND classid = 45455 AND objid = 4) AS "Value"
-                """).SingleAsync(token))
-                await Task.Delay(10, token);
-            await gate.CommitAsync(token);
-            Assert.True((await resend).IsSuccess);
-            Assert.Equal(0, await deletion);
-            Assert.True(await db.Database.SqlQuery<bool>($"""
-                SELECT EXISTS (SELECT FROM "ConfirmationEmailJobs" WHERE "UserId" = {user.Id} AND "Status" = 0) AS "Value"
-                """).SingleAsync(token));
-        }
-        finally
-        {
-            await db.Users.Where(u => u.Id == user.Id).ExecuteDeleteAsync(CancellationToken.None);
-        }
+        var deletion = cleanup.DeleteBatchAsync(token);
+        while (!await db.Database.SqlQueryRaw<bool>("""
+            SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND locktype = 'advisory'
+                AND classid = 45455 AND objid = 4) AS "Value"
+            """).SingleAsync(token))
+            await Task.Delay(10, token);
+        await gate.CommitAsync(token);
+        Assert.True((await resend).IsSuccess);
+        Assert.Equal(0, await deletion);
+        Assert.True(await db.Database.SqlQuery<bool>($"""
+            SELECT EXISTS (SELECT FROM "ConfirmationEmailJobs" WHERE "UserId" = {user.Id} AND "Status" = 0) AS "Value"
+            """).SingleAsync(token));
     }
 
     private static async Task PinStatementClockAsync(ApplicationDbContext db, CancellationToken token)
@@ -90,7 +83,7 @@ public sealed class ConfirmationEmailCleanupTests(PostgreSqlFixture fixture)
         int minutes, int extraMicroseconds, bool eligible)
     {
         var token = TestContext.Current.CancellationToken;
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var services = scope.ServiceProvider;
         var db = services.GetRequiredService<ApplicationDbContext>();
         await using var transaction = await db.Database.BeginTransactionAsync(token);
@@ -124,7 +117,7 @@ public sealed class ConfirmationEmailCleanupTests(PostgreSqlFixture fixture)
     public async Task Retention_DeletesOnlyBeyondTheConfiguredDeadlineAtMicrosecondPrecision()
     {
         var token = TestContext.Current.CancellationToken;
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         await using var transaction = await db.Database.BeginTransactionAsync(token);
         var user = new ApplicationUser();
@@ -162,123 +155,102 @@ public sealed class ConfirmationEmailCleanupTests(PostgreSqlFixture fixture)
     public async Task CleanupMeasurements_CountOnlyDeletedRowsOnce()
     {
         var token = TestContext.Current.CancellationToken;
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var user = new ApplicationUser();
         db.Users.Add(user);
         await db.SaveChangesAsync(token);
         var key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
-        try
-        {
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
-                INSERT INTO "ConfirmationEmailJobs" ("Id","UserId","CreatedAtUtc","NextAttemptAtUtc",
-                    "RegistrationExpiresAtUtc","Status","CompletedAtUtc")
-                VALUES (gen_random_uuid(), {user.Id}, now()-interval '20 days', now()-interval '20 days',
-                    now()-interval '13 days', 2, now()-interval '17 days');
-                INSERT INTO "ConfirmationEmailAttempts" ("Id","JobId","RecipientKey","StartedAtUtc","CompletedAtUtc","Outcome")
-                SELECT gen_random_uuid(),gen_random_uuid(),{key},now()-interval '60 hours',
-                    now()-interval '59 hours',1 FROM generate_series(1,2)
-                """, token);
-            using var metrics = new ActivationMeasurements();
-            var cleanup = scope.ServiceProvider.GetRequiredService<ConfirmationEmailCleanup>();
-            Assert.Equal((1, 2), await cleanup.DeleteBatchAsync(token));
-            Assert.Equal((0, 0), await cleanup.DeleteBatchAsync(token));
-            Assert.Equal(1, metrics.Sum("cleanup.deleted", "table=jobs"));
-            Assert.Equal(2, metrics.Sum("cleanup.deleted", "table=attempts"));
-        }
-        finally
-        {
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
-                DELETE FROM "ConfirmationEmailAttempts" WHERE "RecipientKey" = {key}
-                """, CancellationToken.None);
-            await db.Users.Where(u => u.Id == user.Id).ExecuteDeleteAsync(CancellationToken.None);
-        }
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "ConfirmationEmailJobs" ("Id","UserId","CreatedAtUtc","NextAttemptAtUtc",
+                "RegistrationExpiresAtUtc","Status","CompletedAtUtc")
+            VALUES (gen_random_uuid(), {user.Id}, now()-interval '20 days', now()-interval '20 days',
+                now()-interval '13 days', 2, now()-interval '17 days');
+            INSERT INTO "ConfirmationEmailAttempts" ("Id","JobId","RecipientKey","StartedAtUtc","CompletedAtUtc","Outcome")
+            SELECT gen_random_uuid(),gen_random_uuid(),{key},now()-interval '60 hours',
+                now()-interval '59 hours',1 FROM generate_series(1,2)
+            """, token);
+        using var metrics = new ActivationMeasurements();
+        var cleanup = scope.ServiceProvider.GetRequiredService<ConfirmationEmailCleanup>();
+        Assert.Equal((1, 2), await cleanup.DeleteBatchAsync(token));
+        Assert.Equal((0, 0), await cleanup.DeleteBatchAsync(token));
+        Assert.Equal(1, metrics.Sum("cleanup.deleted", "table=jobs"));
+        Assert.Equal(2, metrics.Sum("cleanup.deleted", "table=attempts"));
     }
 
     [Fact]
     public async Task PeriodicCleanup_SkipsLockedRowsAndRevisitsThemAfterRelease()
     {
         var token = TestContext.Current.CancellationToken;
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var user = new ApplicationUser();
         var key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
         db.Users.Add(user);
         await db.SaveChangesAsync(token);
-        try
-        {
-            var locked = Guid.NewGuid();
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
-                INSERT INTO "ConfirmationEmailJobs" ("Id","UserId","CreatedAtUtc","NextAttemptAtUtc",
-                    "RegistrationExpiresAtUtc","Status","CompletedAtUtc")
-                SELECT id, {user.Id}, now()-interval '20 days', now()-interval '20 days',
-                    now()-interval '13 days', 2, now()-age_days*interval '1 day'
-                FROM (VALUES ({locked}, 18), (gen_random_uuid(), 17)) AS jobs(id,age_days);
-                INSERT INTO "ConfirmationEmailAttempts" ("Id","JobId","RecipientKey","StartedAtUtc")
-                SELECT gen_random_uuid(),gen_random_uuid(),{key},now()-interval '60 hours'
-                FROM generate_series(1,3)
-                """, token);
-            await using var transaction = await db.Database.BeginTransactionAsync(token);
-            // A real completion is being written in parallel. Recovery must skip the
-            // attempt until commit and must then preserve the accepted result.
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
-                SELECT 1 FROM "ConfirmationEmailJobs" WHERE "Id" = {locked} FOR UPDATE;
-                UPDATE "ConfirmationEmailAttempts" SET "CompletedAtUtc" = now(), "Outcome" = 1
-                WHERE "Id" = (SELECT "Id" FROM "ConfirmationEmailAttempts"
-                    WHERE "RecipientKey" = {key} ORDER BY "Id" LIMIT 1)
-                """, token);
-            await using var factory = new PostgreSqlApiFactory(db.Database.GetConnectionString()!);
-            await using var host = factory.WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, config) =>
-                config.AddInMemoryCollection(new Dictionary<string, string?>
-                {
-                    ["ConfirmationEmailPolicy:CleanupInterval"] = "00:00:00.200",
-                    ["ConfirmationEmailPolicy:CleanupBatchSize"] = "1"
-                })));
-            using var client = host.CreateClient();
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-            deadline.CancelAfter(TimeSpan.FromSeconds(10));
-            async Task WaitForCountAsync(int expected)
+        var locked = Guid.NewGuid();
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "ConfirmationEmailJobs" ("Id","UserId","CreatedAtUtc","NextAttemptAtUtc",
+                "RegistrationExpiresAtUtc","Status","CompletedAtUtc")
+            SELECT id, {user.Id}, now()-interval '20 days', now()-interval '20 days',
+                now()-interval '13 days', 2, now()-age_days*interval '1 day'
+            FROM (VALUES ({locked}, 18), (gen_random_uuid(), 17)) AS jobs(id,age_days);
+            INSERT INTO "ConfirmationEmailAttempts" ("Id","JobId","RecipientKey","StartedAtUtc")
+            SELECT gen_random_uuid(),gen_random_uuid(),{key},now()-interval '60 hours'
+            FROM generate_series(1,3)
+            """, token);
+        await using var transaction = await db.Database.BeginTransactionAsync(token);
+        // A real completion is being written in parallel. Recovery must skip the
+        // attempt until commit and must then preserve the accepted result.
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            SELECT 1 FROM "ConfirmationEmailJobs" WHERE "Id" = {locked} FOR UPDATE;
+            UPDATE "ConfirmationEmailAttempts" SET "CompletedAtUtc" = now(), "Outcome" = 1
+            WHERE "Id" = (SELECT "Id" FROM "ConfirmationEmailAttempts"
+                WHERE "RecipientKey" = {key} ORDER BY "Id" LIMIT 1)
+            """, token);
+        await using var host = Api.WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, config) =>
+            config.AddInMemoryCollection(new Dictionary<string, string?>
             {
-                while (await db.Database.SqlQuery<int>($"""
-                    SELECT count(*)::int AS "Value" FROM "ConfirmationEmailJobs" WHERE "UserId" = {user.Id}
-                    """).SingleAsync(deadline.Token) != expected)
-                    await Task.Delay(50, deadline.Token);
-            }
-            await WaitForCountAsync(1);
-            while (await db.Database.SqlQuery<int>($"""
-                SELECT count(*)::int AS "Value" FROM "ConfirmationEmailAttempts"
-                WHERE "RecipientKey" = {key} AND "Outcome" = 0 AND "CompletedAtUtc" IS NOT NULL
-                """).SingleAsync(deadline.Token) != 2)
-                await Task.Delay(50, deadline.Token);
-            await transaction.CommitAsync(token);
-            await WaitForCountAsync(0);
-            Assert.True(await db.Database.SqlQuery<bool>($"""
-                SELECT (count(*) = 3 AND count(*) FILTER (WHERE "Outcome" = 1) = 1) AS "Value"
-                FROM "ConfirmationEmailAttempts" WHERE "RecipientKey" = {key}
-                """).SingleAsync(token));
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
-                UPDATE "ConfirmationEmailAttempts" SET "CompletedAtUtc" = now() - interval '49 hours'
-                WHERE "RecipientKey" = {key}
-                """, token);
-            while (await db.Database.SqlQuery<bool>($"""
-                SELECT EXISTS(SELECT FROM "ConfirmationEmailAttempts" WHERE "RecipientKey" = {key}) AS "Value"
-                """).SingleAsync(deadline.Token))
-                await Task.Delay(50, deadline.Token);
-        }
-        finally
+                ["ConfirmationEmailPolicy:CleanupInterval"] = "00:00:00.200",
+                ["ConfirmationEmailPolicy:CleanupBatchSize"] = "1"
+            })));
+        using var client = host.CreateClient();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        async Task WaitForCountAsync(int expected)
         {
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
-                DELETE FROM "ConfirmationEmailAttempts" WHERE "RecipientKey" = {key}
-                """, CancellationToken.None);
-            await db.Users.Where(u => u.Id == user.Id).ExecuteDeleteAsync(CancellationToken.None);
+            while (await db.Database.SqlQuery<int>($"""
+                SELECT count(*)::int AS "Value" FROM "ConfirmationEmailJobs" WHERE "UserId" = {user.Id}
+                """).SingleAsync(deadline.Token) != expected)
+                await Task.Delay(50, deadline.Token);
         }
+        await WaitForCountAsync(1);
+        while (await db.Database.SqlQuery<int>($"""
+            SELECT count(*)::int AS "Value" FROM "ConfirmationEmailAttempts"
+            WHERE "RecipientKey" = {key} AND "Outcome" = 0 AND "CompletedAtUtc" IS NOT NULL
+            """).SingleAsync(deadline.Token) != 2)
+            await Task.Delay(50, deadline.Token);
+        await transaction.CommitAsync(token);
+        await WaitForCountAsync(0);
+        Assert.True(await db.Database.SqlQuery<bool>($"""
+            SELECT (count(*) = 3 AND count(*) FILTER (WHERE "Outcome" = 1) = 1) AS "Value"
+            FROM "ConfirmationEmailAttempts" WHERE "RecipientKey" = {key}
+            """).SingleAsync(token));
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE "ConfirmationEmailAttempts" SET "CompletedAtUtc" = now() - interval '49 hours'
+            WHERE "RecipientKey" = {key}
+            """, token);
+        while (await db.Database.SqlQuery<bool>($"""
+            SELECT EXISTS(SELECT FROM "ConfirmationEmailAttempts" WHERE "RecipientKey" = {key}) AS "Value"
+            """).SingleAsync(deadline.Token))
+            await Task.Delay(50, deadline.Token);
     }
 
     [Fact]
     public async Task Batches_RespectTerminalRetentionActiveJobsAndUnresolvedOrRecentlyCompletedAttempts()
     {
         var token = TestContext.Current.CancellationToken;
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         await using var transaction = await db.Database.BeginTransactionAsync(token);
         var pending = new ApplicationUser { RegistrationExpiresAtUtc = DateTimeOffset.UtcNow.AddDays(-1) };

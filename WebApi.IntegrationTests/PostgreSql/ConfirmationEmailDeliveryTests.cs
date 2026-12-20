@@ -4,7 +4,6 @@ using Application.Users.ResendEmailConfirmation;
 using Outcome = Application.Abstractions.Email.ConfirmationEmailDeliveryOutcome;
 using Mediator;
 using Microsoft.AspNetCore.Identity;
-using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -14,7 +13,7 @@ using Persistence.Identity;
 namespace WebApi.IntegrationTests.PostgreSql;
 
 [Collection("PostgreSql"), Trait("Category", "PostgreSql")]
-public sealed class ConfirmationEmailDeliveryTests(PostgreSqlFixture fixture)
+public sealed class ConfirmationEmailDeliveryTests(PostgreSqlFixture fixture) : PostgreSqlTest(fixture)
 {
     private static CancellationToken Cancellation => TestContext.Current.CancellationToken;
 
@@ -104,24 +103,13 @@ public sealed class ConfirmationEmailDeliveryTests(PostgreSqlFixture fixture)
 
     private async Task WithAccountAsync(Func<IServiceProvider, ApplicationUser, RecordingEmailSender, Task> test)
     {
-        using var source = fixture.Services.CreateScope();
-        var db = source.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        await using var factory = new PostgreSqlApiFactory(db.Database.GetConnectionString()!);
-        var sender = new RecordingEmailSender();
-        await using var host = factory.WithWebHostBuilder(builder =>
-            builder.ConfigureTestServices(services => services.AddSingleton<IConfirmationEmailSender>(sender)));
-        using var scope = host.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
+        var sender = Assert.IsType<RecordingEmailSender>(scope.ServiceProvider.GetRequiredService<IConfirmationEmailSender>());
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var email = $"delivery-{Guid.NewGuid():N}@example.test";
         var user = new ApplicationUser { RegistrationExpiresAtUtc = DateTimeOffset.UtcNow.AddDays(1), UserName = email, Email = email };
         Assert.True((await users.CreateAsync(user)).Succeeded);
-        try
-        {
-            await test(scope.ServiceProvider, user, sender);
-        }
-        finally
-        {
-            await db.Users.Where(u => u.Id == user.Id).ExecuteDeleteAsync(Cancellation);
-        }
+
+        await test(scope.ServiceProvider, user, sender);
     }
 }

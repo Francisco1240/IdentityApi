@@ -12,7 +12,7 @@ using Serilog.Formatting.Compact;
 namespace WebApi.IntegrationTests.PostgreSql;
 
 [Collection("PostgreSql"), Trait("Category", "PostgreSql")]
-public sealed class ConfirmationEmailJobTests(PostgreSqlFixture fixture)
+public sealed class ConfirmationEmailJobTests(PostgreSqlFixture fixture) : PostgreSqlTest(fixture)
 {
     private static CancellationToken Cancellation => TestContext.Current.CancellationToken;
 
@@ -21,7 +21,7 @@ public sealed class ConfirmationEmailJobTests(PostgreSqlFixture fixture)
     [InlineData(true)]
     public async Task RejectedJob_RollsBackUserAndPriorJobWithoutLeakingProviderDetails(bool renew)
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var registration = scope.ServiceProvider.GetRequiredService<IUserRegistrationService>();
         var email = $"rollback-{Guid.NewGuid():N}@example.test";
@@ -50,7 +50,7 @@ public sealed class ConfirmationEmailJobTests(PostgreSqlFixture fixture)
             await Assert.ThrowsAsync<DbUpdateException>(() => registration.RegisterAsync(email, Cancellation));
             Assert.False(db.ChangeTracker.HasChanges());
             Assert.Equal(0, await db.SaveChangesAsync(Cancellation));
-            using var readScope = fixture.Services.CreateScope();
+            using var readScope = Api.Services.CreateScope();
             var read = readScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var after = await read.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Email == email, Cancellation);
             if (before is null)
@@ -68,7 +68,7 @@ public sealed class ConfirmationEmailJobTests(PostgreSqlFixture fixture)
 
             using var output = new StringWriter();
             var formatter = new CompactJsonFormatter();
-            foreach (var entry in fixture.Logs.Events)
+            foreach (var entry in Api.Logs.Events)
                 formatter.Format(entry, output);
             var logs = output.ToString();
             Assert.False(logs.Contains("private-job-failure", StringComparison.Ordinal));
@@ -80,14 +80,13 @@ public sealed class ConfirmationEmailJobTests(PostgreSqlFixture fixture)
                 DROP TRIGGER reject_activation_job ON "ConfirmationEmailJobs";
                 DROP FUNCTION reject_activation_job();
                 """, CancellationToken.None);
-            await db.Users.Where(u => u.Email == email).ExecuteDeleteAsync(CancellationToken.None);
         }
     }
 
     [Fact]
     public async Task ConcurrentResends_OnlyScheduleOneActiveJobAndPreserveTerminalHistory()
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var manager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var email = $"resend-{Guid.NewGuid():N}@example.test";
@@ -99,7 +98,7 @@ public sealed class ConfirmationEmailJobTests(PostgreSqlFixture fixture)
 
         async Task ResendAsync()
         {
-            using var request = fixture.Services.CreateScope();
+            using var request = Api.Services.CreateScope();
             var result = await request.ServiceProvider.GetRequiredService<ISender>().Send(
                 new ResendEmailConfirmationCommand($" {email.ToUpperInvariant()} "), Cancellation);
             Assert.True(result.IsSuccess);

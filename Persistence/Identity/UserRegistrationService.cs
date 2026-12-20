@@ -26,15 +26,15 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
             await using var transaction = await admission.TryBeginAsync(cancellationToken);
             if (transaction is null)
             {
-                ConfirmationEmailScheduler.Record("register", "full");
+                ConfirmationEmailMetrics.RecordScheduling("register", "full");
                 return Result.Failure<RegisterUserResponse>(ConfirmationEmailErrors.SchedulingUnavailable);
             }
             return await CreateOrRenewAsync(email, transaction, cancellationToken);
         }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested)
         {
-            ConfirmationEmailScheduler.Record("register", "failed");
-            if (ConfirmationEmailScheduler.IsUnavailable(error))
+            ConfirmationEmailMetrics.RecordScheduling("register", "failed");
+            if (PostgreSqlErrors.IsUnavailable(error))
                 return Result.Failure<RegisterUserResponse>(ConfirmationEmailErrors.SchedulingUnavailable);
             throw;
         }
@@ -74,7 +74,7 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
         if (result.Succeeded)
         {
             await transaction.CommitAsync(cancellationToken);
-            ConfirmationEmailScheduler.Record("register", "scheduled");
+            ConfirmationEmailMetrics.RecordScheduling("register", "scheduled");
             return Result.Success(new RegisterUserResponse(user.Id));
         }
 
@@ -114,7 +114,7 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
             await context.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             committed = true;
-            ConfirmationEmailScheduler.Record("renew", "scheduled");
+            ConfirmationEmailMetrics.RecordScheduling("renew", "scheduled");
             return Result.Success(new RegisterUserResponse(existing.Id));
         }
         finally

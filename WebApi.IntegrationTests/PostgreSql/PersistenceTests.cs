@@ -9,12 +9,12 @@ using Persistence.Identity;
 namespace WebApi.IntegrationTests.PostgreSql;
 
 [Collection("PostgreSql"), Trait("Category", "PostgreSql")]
-public sealed class PersistenceTests(PostgreSqlFixture fixture)
+public sealed class PersistenceTests(PostgreSqlFixture fixture) : PostgreSqlTest(fixture)
 {
     [Fact]
     public async Task Migrations_RemoveSampleTablesAndPreserveHistory()
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var applied = (await db.Database.GetAppliedMigrationsAsync(TestContext.Current.CancellationToken)).ToArray();
         Assert.Contains("20261127051136_InitialCreate", applied);
@@ -34,7 +34,7 @@ public sealed class PersistenceTests(PostgreSqlFixture fixture)
     [Fact]
     public async Task Cleanup_DeletesOnlyExpiredUnassociatedPreregistrations()
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var cancellation = TestContext.Current.CancellationToken;
         await using var transaction = await db.Database.BeginTransactionAsync(cancellation);
@@ -57,7 +57,7 @@ public sealed class PersistenceTests(PostgreSqlFixture fixture)
     [Fact]
     public async Task AttemptMigration_PreservesReservedJobAndHistorySurvivesAccountDeletion()
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var migrator = db.GetService<IMigrator>();
         var token = TestContext.Current.CancellationToken;
@@ -106,7 +106,7 @@ public sealed class PersistenceTests(PostgreSqlFixture fixture)
     [Fact]
     public async Task UpgradeFromRemoveSampleDomain_CreatesIdentitySchema()
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var migrator = db.GetService<IMigrator>();
         try
@@ -128,7 +128,7 @@ public sealed class PersistenceTests(PostgreSqlFixture fixture)
     public async Task UpgradeFromInitialMigration_RemovesSampleTables()
     {
         // Only the fixture-owned disposable database is used. Always restore the latest schema.
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var migrator = db.GetService<IMigrator>();
         try

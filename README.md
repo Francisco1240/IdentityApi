@@ -399,7 +399,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 204 cases. Selected areas are listed below.
+The suite has 201 Docker-free cases and 84 PostgreSQL cases. Selected areas are listed below.
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
@@ -417,7 +417,7 @@ The Docker-free suite has 204 cases. Selected areas are listed below.
 | HTTP and database telemetry | 8 | Incoming context propagation, Serilog correlation, proxy and legacy attribute privacy across HTTP statuses, Npgsql error privacy, native HTTP/runtime metrics |
 | Identity composition/model | 3 | Scoped managers/stores/context, Guid keys, unique email index, job schema and uniqueness and snapshot consistency without a database connection |
 | Identity policies | 8 | ASCII/Unicode length boundaries, spaces, native hashing, unique-email option and unrestricted username character set |
-| Email confirmation tokens | 5 | Native provider and lifetime, tampering, user/purpose/stamp binding, expiration and key persistence across isolated hosts |
+| Activation tokens | 2 | Provider and lifetime configuration, tampering and user, purpose and security stamp binding. Activation tests cover expiry and key persistence across hosts. |
 | ActivateAccount command and service | 22 | Input validation, safe serialization, Mediator dispatch, expiry, password retry, replay prevention, conflicts and failed write cleanup |
 | Confirmation email transport | 14 | Startup validation, loopback SMTP, MIME links, SMTPUTF8, TLS enforcement, rejection privacy, timeout, cancellation and input safety |
 | Confirmation email delivery | 3 | Shared lease limit, scoped registration, empty identifiers, cancellation before lookup and sanitized store failure |
@@ -456,7 +456,7 @@ PostgreSQL transport tests invoke delivery explicitly with a recording sender. T
 
 The concurrency test verifies that exactly one account persists and the other command returns a conflict. The losing context detaches the rejected user, keeps an unrelated role tracked and successfully saves a change to that role. The registration tests also check captured Serilog events for the supplied passwords and stored password hashes.
 
-The fixture owns one `postgres:18.7` container, a dynamic port, an `identityapi_tests_<GUID>` database and random credentials. It never reads development secrets or accepts an external connection. It applies migrations with MigrateAsync and disposes its resources with Ryuk enabled. The upgrade test restores the latest schema in finally; no sample-table TRUNCATE remains. The outage test pauses only its own disposable database and resumes it in finally. These tests run sequentially within their collection.
+The fixture owns one `postgres:18.7` container, a dynamic port, an `identityapi_tests_<GUID>` database and random credentials. It never reads development secrets or accepts an external connection. It applies migrations with MigrateAsync and disposes its resources with Ryuk enabled. Tests run sequentially within the collection. Before each case, the fixture clears attempt history, users, dependent jobs and roles in the disposable database. Each case has its own API factory. The upgrade test restores the latest schema and the outage test resumes its container in `finally` blocks.
 
 Only when Docker operations are authorized:
 

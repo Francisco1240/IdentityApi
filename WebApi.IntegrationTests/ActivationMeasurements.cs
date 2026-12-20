@@ -9,7 +9,7 @@ internal sealed class ActivationMeasurements : IDisposable
 {
     private readonly MeterListener listener = new();
     private readonly Activity activity = new Activity("activation-test").Start();
-    private readonly ConcurrentQueue<(string Name, double Value, string Tags)> values = new();
+    private readonly ConcurrentQueue<(string Name, double Value, string[] Tags)> values = new();
 
     public ActivationMeasurements()
     {
@@ -28,12 +28,17 @@ internal sealed class ActivationMeasurements : IDisposable
         // The meter is shared. Only inspect measurements from this async test flow.
         if (Activity.Current != activity)
             return;
-        values.Enqueue((instrument.Name, value, string.Join(",", tags.ToArray().Select(t => $"{t.Key}={t.Value}"))));
+        values.Enqueue((instrument.Name, value, tags.ToArray().Select(t => $"{t.Key}={t.Value}")
+            .Order(StringComparer.Ordinal).ToArray()));
     }
 
-    public double Sum(string name, string? exactTags = null) =>
-        values.Where(v => v.Name == "identity.activation." + name && (exactTags is null || v.Tags == exactTags))
+    public double Sum(string name, params string[] exactTags)
+    {
+        var expected = exactTags.Order(StringComparer.Ordinal).ToArray();
+        return values.Where(v => v.Name == "identity.activation." + name &&
+                (expected.Length == 0 || v.Tags.SequenceEqual(expected)))
             .Sum(v => v.Value);
+    }
 
     public double Gauge(string name) =>
         values.Single(v => v.Name == "identity.activation.queue." + name && v.Tags.Length == 0).Value;

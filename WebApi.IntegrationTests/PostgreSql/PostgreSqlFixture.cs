@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -13,17 +12,7 @@ namespace WebApi.IntegrationTests.PostgreSql;
 public sealed class PostgreSqlFixture : IAsyncLifetime
 {
     private PostgreSqlContainer? _container;
-    private PostgreSqlApiFactory? _factory;
     private string? _connectionString;
-
-    public IServiceProvider Services => _factory!.Services;
-    internal CaptureActivities Traces => _factory!.Traces;
-    internal CaptureSink Logs => _factory!.Logs;
-    public HttpClient CreateClient() => _factory!.CreateClient(new WebApplicationFactoryClientOptions
-    {
-        BaseAddress = new Uri("https://localhost"),
-        AllowAutoRedirect = false
-    });
 
     public async ValueTask InitializeAsync()
     {
@@ -45,13 +34,6 @@ public sealed class PostgreSqlFixture : IAsyncLifetime
             // Migrations and cleanup use only this container-derived connection, never host configuration.
             await using (var context = CreateContext())
                 await context.Database.MigrateAsync(startup.Token);
-
-            _factory = new PostgreSqlApiFactory(_connectionString);
-            using var scope = Services.CreateScope();
-            var environment = scope.ServiceProvider.GetRequiredService<IHostEnvironment>();
-            var configured = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Database.GetConnectionString();
-            if (!environment.IsProduction() || configured != _connectionString)
-                throw new InvalidOperationException("The test host must use Production and the owned test database.");
         }
         catch
         {
@@ -68,18 +50,40 @@ public sealed class PostgreSqlFixture : IAsyncLifetime
             .UseNpgsql(_connectionString).Options, NullLogger<ApplicationDbContext>.Instance);
     }
 
+    internal async ValueTask ResetAsync(CancellationToken token)
+    {
+        // The collection runs serially in a disposable database. Attempts have no FK,
+        // so deleting users alone would leave quota history from earlier cases.
+        await using var db = CreateContext();
+        await db.Database.ExecuteSqlRawAsync("""
+            DELETE FROM "ConfirmationEmailAttempts";
+            DELETE FROM "AspNetUsers";
+            DELETE FROM "AspNetRoles";
+            """, token);
+    }
+
+    internal PostgreSqlApiFactory CreateApi()
+    {
+        var api = new PostgreSqlApiFactory(_connectionString ?? throw new InvalidOperationException());
+        api.ClientOptions.BaseAddress = new Uri("https://localhost");
+        api.ClientOptions.AllowAutoRedirect = false;
+        return api;
+    }
+
+    internal void VerifyHost(IServiceProvider services)
+    {
+        using var scope = services.CreateScope();
+        var environment = scope.ServiceProvider.GetRequiredService<IHostEnvironment>();
+        var configured = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Database.GetConnectionString();
+        if (!environment.IsProduction() || configured != _connectionString)
+            throw new InvalidOperationException("The test host must use Production and the owned test database.");
+    }
+
     public Task PauseDatabaseAsync(CancellationToken token) => _container!.PauseAsync(token);
     public Task UnpauseDatabaseAsync(CancellationToken token) => _container!.UnpauseAsync(token);
 
     public async ValueTask DisposeAsync()
     {
-        try
-        {
-            if (_factory is not null) await _factory.DisposeAsync();
-        }
-        finally
-        {
-            if (_container is not null) await _container.DisposeAsync();
-        }
+        if (_container is not null) await _container.DisposeAsync();
     }
 }

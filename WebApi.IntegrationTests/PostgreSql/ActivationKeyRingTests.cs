@@ -17,14 +17,14 @@ using Serilog.Formatting.Compact;
 namespace WebApi.IntegrationTests.PostgreSql;
 
 [Collection("PostgreSql"), Trait("Category", "PostgreSql")]
-public sealed class ActivationKeyRingTests(PostgreSqlFixture fixture)
+public sealed class ActivationKeyRingTests(PostgreSqlFixture fixture) : PostgreSqlTest(fixture)
 {
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
     [Fact]
     public async Task ActivationAcrossRestartAndRotation_RequiresMatchingKeysAndPurpose_ConsumesBothLinks()
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var connection = db.Database.GetConnectionString()!;
         var email = $"rotation-{Guid.NewGuid():N}@example.test";
@@ -104,12 +104,6 @@ public sealed class ActivationKeyRingTests(PostgreSqlFixture fixture)
         finally
         {
             directory.Delete(recursive: true);
-            // Attempts outlive their jobs and would otherwise consume the shared fixture's budget.
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
-                DELETE FROM "ConfirmationEmailAttempts" a USING "ConfirmationEmailJobs" j, "AspNetUsers" u
-                WHERE a."JobId" = j."Id" AND j."UserId" = u."Id" AND u."Email" = {email}
-                """, CancellationToken.None);
-            await db.Users.Where(u => u.Email == email).ExecuteDeleteAsync(CancellationToken.None);
         }
     }
 

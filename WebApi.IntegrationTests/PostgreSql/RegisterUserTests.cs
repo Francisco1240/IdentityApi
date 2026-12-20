@@ -17,15 +17,15 @@ using Serilog.Formatting.Compact;
 namespace WebApi.IntegrationTests.PostgreSql;
 
 [Collection("PostgreSql"), Trait("Category", "PostgreSql")]
-public sealed class RegisterUserTests(PostgreSqlFixture fixture)
+public sealed class RegisterUserTests(PostgreSqlFixture fixture) : PostgreSqlTest(fixture)
 {
     private const string Password = "  synthetic registration phrase  ";
 
     [Fact]
     public async Task HttpRegistration_RejectsLegacyPasswordAndHidesDuplicates()
     {
-        using var client = fixture.CreateClient();
-        using var scope = fixture.Services.CreateScope();
+        using var client = Api.CreateClient();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var email = $"http-{Guid.NewGuid():N}@example.test";
         var cancellation = TestContext.Current.CancellationToken;
@@ -46,29 +46,22 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
             Assert.Empty(await response.Content.ReadAsByteArrayAsync(cancellation));
         }
 
-        try
-        {
-            await CheckPasswordErrorAsync();
-            Assert.False(await db.Users.AnyAsync(u => u.Email == email, cancellation));
-            await RegisterAsync(email);
-            await CheckPasswordErrorAsync();
-            await RegisterAsync(email.ToUpperInvariant());
+        await CheckPasswordErrorAsync();
+        Assert.False(await db.Users.AnyAsync(u => u.Email == email, cancellation));
+        await RegisterAsync(email);
+        await CheckPasswordErrorAsync();
+        await RegisterAsync(email.ToUpperInvariant());
 
-            var saved = await db.Users.AsNoTracking().SingleAsync(u => u.Email == email, cancellation);
-            Assert.False(saved.EmailConfirmed);
-            AssertLogsExclude(email, email.ToUpperInvariant(), Password.Trim());
-        }
-        finally
-        {
-            await db.Users.Where(u => u.Email == email).ExecuteDeleteAsync(cancellation);
-        }
+        var saved = await db.Users.AsNoTracking().SingleAsync(u => u.Email == email, cancellation);
+        Assert.False(saved.EmailConfirmed);
+        AssertLogsExclude(email, email.ToUpperInvariant(), Password.Trim());
     }
 
     [Fact]
     public async Task MediatorRegistration_PersistsOneJobWithoutSendingAndKeepsActivationUsable()
     {
         var email = $"josé-{Guid.NewGuid():N}@example.test";
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var result = await scope.ServiceProvider.GetRequiredService<ISender>()
             .Send(new RegisterUserCommand($" {email} "), TestContext.Current.CancellationToken);
         Assert.True(result.IsSuccess);
@@ -80,7 +73,7 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
         Assert.Equal(result.Value.UserId, message.UserId);
         Assert.Equal(email, message.Recipient);
 
-        using var readScope = fixture.Services.CreateScope();
+        using var readScope = Api.Services.CreateScope();
         var users = readScope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var saved = await users.FindByIdAsync(result.Value.UserId.ToString());
         Assert.NotNull(saved);
@@ -100,10 +93,14 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
         var confirmation = await readScope.ServiceProvider.GetRequiredService<ISender>()
             .Send(new ActivateAccountCommand(message.UserId, message.Code, Password), TestContext.Current.CancellationToken);
         Assert.True(confirmation.IsSuccess);
-        using var verifyScope = fixture.Services.CreateScope();
+        using var verifyScope = Api.Services.CreateScope();
         var manager = verifyScope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var confirmed = await manager.FindByIdAsync(message.UserId.ToString());
         Assert.NotNull(confirmed);
+        Assert.NotEqual(Guid.Empty, confirmed.Id);
+        Assert.Equal(email.ToUpperInvariant(), confirmed.NormalizedUserName);
+        Assert.False(string.IsNullOrWhiteSpace(confirmed.PasswordHash));
+        Assert.NotEqual(Password, confirmed.PasswordHash);
         Assert.True(confirmed.EmailConfirmed);
         Assert.Null(confirmed.RegistrationExpiresAtUtc);
         Assert.True(await manager.CheckPasswordAsync(confirmed, Password));
@@ -126,7 +123,7 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
     {
         const string email = "invalid-email";
         const string code = "Registration.InvalidEmail";
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var result = await scope.ServiceProvider.GetRequiredService<ISender>()
             .Send(new RegisterUserCommand(email), TestContext.Current.CancellationToken);
         Assert.True(result.IsFailure);
@@ -146,7 +143,7 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
 
         async Task<Result<RegisterUserResponse>> RegisterAsync()
         {
-            using var scope = fixture.Services.CreateScope();
+            using var scope = Api.Services.CreateScope();
             var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var role = new ApplicationRole { Name = $"tracked-{Guid.NewGuid():N}" };
             context.Roles.Add(role);
@@ -190,15 +187,13 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
         var results = await Task.WhenAll(RegisterAsync(), RegisterAsync());
         var success = Assert.Single(results, result => result.IsSuccess);
         Assert.Equal(RegistrationErrors.AccountAlreadyExists, Assert.Single(results, result => result.IsFailure).Error);
-        using var readScope = fixture.Services.CreateScope();
+        using var readScope = Api.Services.CreateScope();
         var db = readScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var saved = await db.Users.SingleAsync(user => user.Email == email, TestContext.Current.CancellationToken);
         Assert.Equal(success.Value.UserId, saved.Id);
         Assert.Null(saved.PasswordHash);
         Assert.NotNull(saved.RegistrationExpiresAtUtc);
         AssertLogsExclude(email);
-        var manager = readScope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        Assert.True((await manager.DeleteAsync(saved)).Succeeded);
     }
 
     [Fact]
@@ -206,56 +201,49 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
     {
         var cancellation = TestContext.Current.CancellationToken;
         var email = $"renew-{Guid.NewGuid():N}@example.test";
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var sender = scope.ServiceProvider.GetRequiredService<ISender>();
         var command = new RegisterUserCommand(email);
-        try
-        {
-            var first = await sender.Send(command, cancellation);
-            var processor = scope.ServiceProvider.GetRequiredService<ConfirmationEmailJobProcessor>();
-            Assert.True(await processor.ProcessNextAsync(TimeSpan.FromSeconds(90), cancellation));
-            var original = Assert.Single(GetSender(scope).Messages);
-            var id = first.Value.UserId;
-            await db.Users.Where(u => u.Id == id).ExecuteUpdateAsync(update =>
-                update.SetProperty(u => u.RegistrationExpiresAtUtc, DateTimeOffset.UtcNow.AddDays(-1)), cancellation);
-            db.ChangeTracker.Clear();
-            var scheduler = scope.ServiceProvider.GetRequiredService<IConfirmationEmailScheduler>();
-            Assert.True((await scheduler.ScheduleResendAsync(email, cancellation)).IsSuccess);
-            Assert.Single(GetSender(scope).Messages);
-            var renewed = await sender.Send(command, cancellation);
-            Assert.Equal(id, renewed.Value.UserId);
-            Assert.Equal(1, await PendingJobsAsync(db, id));
-            var states = await db.Database.SqlQuery<short>($"""
-                SELECT "Status" AS "Value" FROM "ConfirmationEmailJobs" WHERE "UserId" = {id}
-                """).ToListAsync(cancellation);
-            Assert.Equal(new short[] { 0, 2 }, states.Order());
-            Assert.Single(GetSender(scope).Messages);
-            Assert.False(await processor.ProcessNextAsync(TimeSpan.FromSeconds(90), cancellation));
-            // Advance the persisted history and the scheduled date past the recipient cooldown.
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
-                UPDATE "ConfirmationEmailAttempts" SET "StartedAtUtc" = "StartedAtUtc" - interval '2 minutes',
-                    "CompletedAtUtc" = "CompletedAtUtc" - interval '2 minutes'
-                WHERE "JobId" IN (SELECT "Id" FROM "ConfirmationEmailJobs" WHERE "UserId" = {id});
-                UPDATE "ConfirmationEmailJobs" SET "NextAttemptAtUtc" = "CreatedAtUtc" WHERE "UserId" = {id};
-                """, cancellation);
-            Assert.True(await processor.ProcessNextAsync(TimeSpan.FromSeconds(90), cancellation));
-            var messages = GetSender(scope).Messages;
-            Assert.Equal(2, messages.Count);
-            var stale = await sender.Send(new ActivateAccountCommand(id, original.Code, Password), cancellation);
-            Assert.Equal(AccountActivationErrors.InvalidCode, Assert.Single(Assert.IsType<ValidationResult>(stale).Errors));
-            var weak = await sender.Send(new ActivateAccountCommand(id, messages[1].Code, "weak"), cancellation);
-            Assert.True(weak.IsFailure);
-            var pending = await db.Users.AsNoTracking().SingleAsync(u => u.Id == id, cancellation);
-            Assert.False(pending.EmailConfirmed);
-            Assert.Null(pending.PasswordHash);
-            Assert.True(pending.RegistrationExpiresAtUtc > DateTimeOffset.UtcNow);
-            Assert.True((await sender.Send(new ActivateAccountCommand(id, messages[1].Code, Password), cancellation)).IsSuccess);
-        }
-        finally
-        {
-            await db.Users.Where(u => u.Email == email).ExecuteDeleteAsync(CancellationToken.None);
-        }
+        var first = await sender.Send(command, cancellation);
+        var processor = scope.ServiceProvider.GetRequiredService<ConfirmationEmailJobProcessor>();
+        Assert.True(await processor.ProcessNextAsync(TimeSpan.FromSeconds(90), cancellation));
+        var original = Assert.Single(GetSender(scope).Messages);
+        var id = first.Value.UserId;
+        await db.Users.Where(u => u.Id == id).ExecuteUpdateAsync(update =>
+            update.SetProperty(u => u.RegistrationExpiresAtUtc, DateTimeOffset.UtcNow.AddDays(-1)), cancellation);
+        db.ChangeTracker.Clear();
+        var scheduler = scope.ServiceProvider.GetRequiredService<IConfirmationEmailScheduler>();
+        Assert.True((await scheduler.ScheduleResendAsync(email, cancellation)).IsSuccess);
+        Assert.Single(GetSender(scope).Messages);
+        var renewed = await sender.Send(command, cancellation);
+        Assert.Equal(id, renewed.Value.UserId);
+        Assert.Equal(1, await PendingJobsAsync(db, id));
+        var states = await db.Database.SqlQuery<short>($"""
+            SELECT "Status" AS "Value" FROM "ConfirmationEmailJobs" WHERE "UserId" = {id}
+            """).ToListAsync(cancellation);
+        Assert.Equal(new short[] { 0, 2 }, states.Order());
+        Assert.Single(GetSender(scope).Messages);
+        Assert.False(await processor.ProcessNextAsync(TimeSpan.FromSeconds(90), cancellation));
+        // Advance the persisted history and the scheduled date past the recipient cooldown.
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE "ConfirmationEmailAttempts" SET "StartedAtUtc" = "StartedAtUtc" - interval '2 minutes',
+                "CompletedAtUtc" = "CompletedAtUtc" - interval '2 minutes'
+            WHERE "JobId" IN (SELECT "Id" FROM "ConfirmationEmailJobs" WHERE "UserId" = {id});
+            UPDATE "ConfirmationEmailJobs" SET "NextAttemptAtUtc" = "CreatedAtUtc" WHERE "UserId" = {id};
+            """, cancellation);
+        Assert.True(await processor.ProcessNextAsync(TimeSpan.FromSeconds(90), cancellation));
+        var messages = GetSender(scope).Messages;
+        Assert.Equal(2, messages.Count);
+        var stale = await sender.Send(new ActivateAccountCommand(id, original.Code, Password), cancellation);
+        Assert.Equal(AccountActivationErrors.InvalidCode, Assert.Single(Assert.IsType<ValidationResult>(stale).Errors));
+        var weak = await sender.Send(new ActivateAccountCommand(id, messages[1].Code, "weak"), cancellation);
+        Assert.True(weak.IsFailure);
+        var pending = await db.Users.AsNoTracking().SingleAsync(u => u.Id == id, cancellation);
+        Assert.False(pending.EmailConfirmed);
+        Assert.Null(pending.PasswordHash);
+        Assert.True(pending.RegistrationExpiresAtUtc > DateTimeOffset.UtcNow);
+        Assert.True((await sender.Send(new ActivateAccountCommand(id, messages[1].Code, Password), cancellation)).IsSuccess);
     }
 
     private static RecordingEmailSender GetSender(IServiceScope scope) =>
@@ -263,7 +251,7 @@ public sealed class RegisterUserTests(PostgreSqlFixture fixture)
 
     private void AssertLogsExclude(params string[] sensitiveValues)
     {
-        var events = fixture.Logs.Events;
+        var events = Api.Logs.Events;
         Assert.NotEmpty(events);
         using var output = new StringWriter();
         var formatter = new CompactJsonFormatter();

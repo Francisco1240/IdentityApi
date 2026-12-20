@@ -8,7 +8,7 @@ using Npgsql;
 namespace WebApi.IntegrationTests.PostgreSql;
 
 [Collection("PostgreSql"), Trait("Category", "PostgreSql")]
-public sealed class IdentityTests(PostgreSqlFixture fixture)
+public sealed class IdentityTests(PostgreSqlFixture fixture) : PostgreSqlTest(fixture)
 {
     private static ApplicationUser NewUser()
     {
@@ -18,37 +18,6 @@ public sealed class IdentityTests(PostgreSqlFixture fixture)
     // Synthetic test input, never a development credential.
     private const string Password = "Test-only-Password42!";
 
-    [Fact]
-    public async Task ConfirmEmail_PersistsConfirmationAndStampRotationInvalidatesToken()
-    {
-        using var scope = fixture.Services.CreateScope();
-        var manager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        var user = NewUser();
-        Assert.True((await manager.CreateAsync(user, Password)).Succeeded);
-        try
-        {
-            Assert.False(await manager.IsEmailConfirmedAsync(user));
-            var original = await manager.GenerateEmailConfirmationTokenAsync(user);
-            Assert.True((await manager.UpdateSecurityStampAsync(user)).Succeeded);
-            var rejected = await manager.ConfirmEmailAsync(user, original);
-            Assert.False(rejected.Succeeded);
-            Assert.Equal("InvalidToken", Assert.Single(rejected.Errors).Code);
-            Assert.False(await manager.IsEmailConfirmedAsync(user));
-
-            var current = await manager.GenerateEmailConfirmationTokenAsync(user);
-            Assert.True((await manager.ConfirmEmailAsync(user, current)).Succeeded);
-
-            using var readScope = fixture.Services.CreateScope();
-            var reader = readScope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-            var saved = await reader.FindByIdAsync(user.Id.ToString());
-            Assert.NotNull(saved);
-            Assert.True(await reader.IsEmailConfirmedAsync(saved));
-        }
-        finally
-        {
-            Assert.True((await manager.DeleteAsync(user)).Succeeded);
-        }
-    }
 
     [Fact]
     public async Task ConcurrentRegistrations_WithSameEmail_PersistOnlyOneUser()
@@ -58,7 +27,7 @@ public sealed class IdentityTests(PostgreSqlFixture fixture)
 
         async Task<bool> RegisterAsync()
         {
-            using var scope = fixture.Services.CreateScope();
+            using var scope = Api.Services.CreateScope();
             var manager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
             // Both real validators must finish before either store inserts the user.
             manager.UserValidators.Add(gate);
@@ -80,13 +49,12 @@ public sealed class IdentityTests(PostgreSqlFixture fixture)
         var results = await Task.WhenAll(RegisterAsync(), RegisterAsync());
         Assert.Single(results, succeeded => succeeded);
         Assert.Single(results, succeeded => !succeeded);
-        using var readScope = fixture.Services.CreateScope();
+        using var readScope = Api.Services.CreateScope();
         var users = readScope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var db = readScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var persisted = await db.Users.SingleAsync(user => user.NormalizedEmail == users.NormalizeEmail(email),
             TestContext.Current.CancellationToken);
         Assert.True(await users.CheckPasswordAsync(persisted, Password));
-        Assert.True((await users.DeleteAsync(persisted)).Succeeded);
     }
 
     private sealed class RegistrationGate : IUserValidator<ApplicationUser>
@@ -102,30 +70,35 @@ public sealed class IdentityTests(PostgreSqlFixture fixture)
         }
     }
 
-    [Fact]
-    public async Task DuplicateNormalizedEmail_IsRejectedByUserManager()
+    [Theory]
+    [InlineData(true, "DuplicateEmail")]
+    [InlineData(false, "DuplicateUserName")]
+    public async Task NormalizedDuplicates_AreRejectedBeforeInsert(bool duplicateEmail, string expectedCode)
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var user = NewUser();
-        Assert.True((await users.CreateAsync(user, Password)).Succeeded);
+        Assert.True((await users.CreateAsync(user)).Succeeded);
         var duplicate = NewUser();
-        duplicate.Email = user.Email!.ToUpperInvariant();
-        var result = await users.CreateAsync(duplicate, Password);
+        if (duplicateEmail)
+            duplicate.Email = user.Email!.ToUpperInvariant();
+        else
+            duplicate.UserName = user.UserName!.ToUpperInvariant();
+
+        var result = await users.CreateAsync(duplicate);
         Assert.False(result.Succeeded);
-        Assert.Contains(result.Errors, error => error.Code == "DuplicateEmail");
+        Assert.Contains(result.Errors, error => error.Code == expectedCode);
         Assert.Null(await users.FindByIdAsync(duplicate.Id.ToString()));
-        Assert.True((await users.DeleteAsync(user)).Succeeded);
     }
 
     [Fact]
     public async Task UniqueEmailIndex_RejectsWritesThatBypassUserValidation()
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var user = NewUser();
-        Assert.True((await users.CreateAsync(user, Password)).Succeeded);
-        using var writeScope = fixture.Services.CreateScope();
+        Assert.True((await users.CreateAsync(user)).Succeeded);
+        using var writeScope = Api.Services.CreateScope();
         var db = writeScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var duplicate = NewUser();
         duplicate.Email = user.Email;
@@ -136,7 +109,6 @@ public sealed class IdentityTests(PostgreSqlFixture fixture)
         var postgres = Assert.IsType<PostgresException>(exception.InnerException);
         Assert.Equal(PostgresErrorCodes.UniqueViolation, postgres.SqlState);
         Assert.Equal("EmailIndex", postgres.ConstraintName);
-        Assert.True((await users.DeleteAsync(user)).Succeeded);
     }
 
     [Theory]
@@ -144,20 +116,19 @@ public sealed class IdentityTests(PostgreSqlFixture fixture)
     [InlineData("josé")]
     public async Task EmailBasedUserName_AllowsEmailCharacters(string localPart)
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var email = $"{localPart}-{Guid.NewGuid():N}@example.test";
         var user = new ApplicationUser { UserName = email, Email = email };
         var result = await users.CreateAsync(user, "a long pass phrase without composition");
         Assert.True(result.Succeeded);
         Assert.NotNull(await users.FindByEmailAsync(email));
-        Assert.True((await users.DeleteAsync(user)).Succeeded);
     }
 
     [Fact]
     public async Task MissingEmail_IsRejected()
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var user = NewUser();
         user.Email = null;
@@ -167,80 +138,33 @@ public sealed class IdentityTests(PostgreSqlFixture fixture)
         Assert.Null(await users.FindByIdAsync(user.Id.ToString()));
     }
 
-    [Fact]
-    public async Task OverlongPassword_DoesNotPersistUser()
+    [Theory]
+    [InlineData(1, "PasswordTooShort")]
+    [InlineData(129, "PasswordTooLong")]
+    public async Task InvalidPassword_DoesNotPersistUser(int length, string expectedCode)
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var user = NewUser();
-        var result = await users.CreateAsync(user, new string('a', 129));
+        var result = await users.CreateAsync(user, new string('a', length));
         Assert.False(result.Succeeded);
-        Assert.Contains(result.Errors, error => error.Code == "PasswordTooLong");
+        Assert.Contains(result.Errors, error => error.Code == expectedCode);
         Assert.Null(await users.FindByIdAsync(user.Id.ToString()));
-    }
-
-    [Fact]
-    public async Task CreateUser_PersistsGuidAndPasswordHash()
-    {
-        using var scope = fixture.Services.CreateScope();
-        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        var user = NewUser();
-        Assert.True((await users.CreateAsync(user, Password)).Succeeded);
-
-        using var readScope = fixture.Services.CreateScope();
-        var reader = readScope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        var saved = await reader.FindByIdAsync(user.Id.ToString());
-        Assert.NotNull(saved);
-        Assert.NotEqual(Guid.Empty, saved.Id);
-        Assert.Equal(user.UserName!.ToUpperInvariant(), saved.NormalizedUserName);
-        Assert.False(string.IsNullOrWhiteSpace(saved.PasswordHash));
-        Assert.NotEqual(Password, saved.PasswordHash);
-        Assert.True(await reader.CheckPasswordAsync(saved, Password));
-        Assert.False(await reader.CheckPasswordAsync(saved, "Incorrect-password42!"));
-        Assert.True((await reader.DeleteAsync(saved)).Succeeded);
-    }
-
-    [Fact]
-    public async Task InvalidPassword_DoesNotPersistUser()
-    {
-        using var scope = fixture.Services.CreateScope();
-        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        var user = NewUser();
-        var result = await users.CreateAsync(user, "x");
-        Assert.False(result.Succeeded);
-        Assert.Contains(result.Errors, error => error.Code == "PasswordTooShort");
-        Assert.Null(await users.FindByIdAsync(user.Id.ToString()));
-    }
-
-    [Fact]
-    public async Task DuplicateNormalizedUserName_IsRejected()
-    {
-        using var scope = fixture.Services.CreateScope();
-        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        var user = NewUser();
-        Assert.True((await users.CreateAsync(user, Password)).Succeeded);
-        var duplicate = NewUser();
-        duplicate.UserName = user.UserName!.ToUpperInvariant();
-        var result = await users.CreateAsync(duplicate, Password);
-        Assert.False(result.Succeeded);
-        Assert.Contains(result.Errors, error => error.Code == "DuplicateUserName");
-        Assert.Null(await users.FindByIdAsync(duplicate.Id.ToString()));
-        Assert.True((await users.DeleteAsync(user)).Succeeded);
     }
 
     [Fact]
     public async Task RoleMembership_IsPersistedAndRemoved()
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = Api.Services.CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var roles = scope.ServiceProvider.GetRequiredService<RoleManager<ApplicationRole>>();
         var user = NewUser();
         var role = new ApplicationRole { Name = $"role-{Guid.NewGuid():N}" };
         Assert.True((await roles.CreateAsync(role)).Succeeded);
-        Assert.True((await users.CreateAsync(user, Password)).Succeeded);
+        Assert.True((await users.CreateAsync(user)).Succeeded);
         Assert.True((await users.AddToRoleAsync(user, role.Name)).Succeeded);
 
-        using var readScope = fixture.Services.CreateScope();
+        using var readScope = Api.Services.CreateScope();
         var db = readScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var membership = await db.UserRoles.SingleAsync(x => x.UserId == user.Id,
             TestContext.Current.CancellationToken);
@@ -251,10 +175,5 @@ public sealed class IdentityTests(PostgreSqlFixture fixture)
         Assert.True(await reader.IsInRoleAsync(saved, role.Name));
         Assert.True((await reader.RemoveFromRoleAsync(saved, role.Name)).Succeeded);
         Assert.False(await reader.IsInRoleAsync(saved, role.Name));
-        Assert.True((await reader.DeleteAsync(saved)).Succeeded);
-        // Clean up in the scope that removed membership; the original scope still tracks it.
-        var roleReader = readScope.ServiceProvider.GetRequiredService<RoleManager<ApplicationRole>>();
-        var savedRole = (await roleReader.FindByIdAsync(role.Id.ToString()))!;
-        Assert.True((await roleReader.DeleteAsync(savedRole)).Succeeded);
     }
 }

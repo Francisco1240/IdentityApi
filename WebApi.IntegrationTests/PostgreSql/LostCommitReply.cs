@@ -11,7 +11,9 @@ namespace WebApi.IntegrationTests.PostgreSql;
 // ReadyForQuery (idle) before closing TCP, so Npgsql never receives the successful reply.
 internal static class LostCommitReply
 {
-    internal static async Task RunAsync(ApplicationDbContext db, int commitNumber, Func<Task> operation,
+    internal const string Marker = "identity_test_commit_boundary";
+
+    internal static async Task RunAsync(ApplicationDbContext db, Func<Task> operation,
         CancellationToken token)
     {
         var target = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString());
@@ -19,7 +21,7 @@ internal static class LostCommitReply
         listener.Start();
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(30));
-        var relay = RelayAsync(listener, target, commitNumber, budget.Token);
+        var relay = RelayAsync(listener, target, budget.Token);
         db.Database.SetConnectionString(new NpgsqlConnectionStringBuilder(target.ConnectionString)
         {
             Host = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port,
@@ -40,7 +42,7 @@ internal static class LostCommitReply
     }
 
     private static async Task RelayAsync(TcpListener listener, NpgsqlConnectionStringBuilder target,
-        int commitNumber, CancellationToken token)
+        CancellationToken token)
     {
         using var client = await listener.AcceptTcpClientAsync(token);
         listener.Stop();
@@ -54,6 +56,7 @@ internal static class LostCommitReply
         try
         {
             var header = new byte[5];
+            var marked = false;
             while (true)
             {
                 await input.ReadExactlyAsync(header, token);
@@ -61,10 +64,9 @@ internal static class LostCommitReply
                 Assert.InRange(length, 0, 1024 * 1024);
                 var data = new byte[length];
                 await input.ReadExactlyAsync(data, token);
-                // Activation is a single implicit transaction. The other paths use explicit COMMIT.
-                if (header[0] == 'C' && (commitNumber == 0
-                        ? data.AsSpan().SequenceEqual("UPDATE 1\0"u8)
-                        : data.AsSpan().SequenceEqual("COMMIT\0"u8) && --commitNumber == 0))
+                if (header[0] == 'N' && System.Text.Encoding.UTF8.GetString(data).Contains(Marker, StringComparison.Ordinal))
+                    marked = true;
+                if (marked && header[0] == 'C')
                 {
                     await input.ReadExactlyAsync(header, token);
                     Assert.Equal((byte)'Z', header[0]);
