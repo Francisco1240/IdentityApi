@@ -130,6 +130,16 @@ WebApi sets the Data Protection application name to `IdentityApi`. Outside Compo
 
 **Pending before production — Data Protection keys.** The development volume provides persistence and filesystem permissions. Configure explicit encryption at rest and protected backups before deployment. Replicas in the same environment must share a key ring. Isolate key storage across environments and from ApiBase. Never commit keys or log token values.
 
+### Activation links across restarts and key rotation (Phase 4.5.7.1)
+
+All replicas must use the same durable Data Protection key ring, application name `IdentityApi` and activation purpose `IdentityApi.AccountActivation.v1`. Configure `DataProtection:KeysPath` on each host to point to shared, access-controlled storage. A database backup alone cannot recover outstanding links. Preserve the original keys and access to their encryption material. The recipient HMAC secret serves a separate purpose and cannot recover links.
+
+Normal rotation keeps older keys available to validate unexpired links. A resend can issue another valid link without extending the registration. The first successful activation sets the password, confirms the email and rotates the security stamp in one update. All outstanding links for that registration then fail, including links issued under different keys.
+
+The PostgreSQL regression test uses the registration and resend endpoints, the outbox processor and the actual activation endpoint. It creates a successor key via the native key manager and reloads the ring on a new host. Hosts missing the issuing key, using an independent ring or using another application name return the same `400 AccountActivation.InvalidLink` and leave the account pending. This response does not distinguish a deployment mismatch from an invalid link. Check the deployment before requesting a new email.
+
+Local verification also stopped all Kestrel processes after SMTP acceptance, then verified rejection with an isolated ring and activation after restoring the shared ring on two replicas. The check covers a controlled rotation with retained keys. It does not establish automatic key propagation times, recovery of deleted or revoked keys, or behavior during a storage outage. Verify the production key store and backup restoration separately.
+
 ## Activation outbox (phases 4.5.3 and 4.5.4)
 
 The scoped EF Identity store and UserRegistrationService share one ApplicationDbContext. On creation, the adapter stages a job with the new user ID before calling `UserManager.CreateAsync`. The store's single transactional SaveChanges inserts the user and dependent job in foreign-key order. Keep the store's automatic save and EF transaction behavior enabled. Rejecting the user detaches the staged job. Renewal uses an explicit transaction for the optimistic stamp/expiry update, cancellation of previous active jobs and insertion of the replacement. Rollback leaves the previous generation intact.

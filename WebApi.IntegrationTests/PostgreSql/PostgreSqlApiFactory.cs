@@ -10,7 +10,7 @@ using Serilog.Core;
 
 namespace WebApi.IntegrationTests.PostgreSql;
 
-internal sealed class PostgreSqlApiFactory(string connectionString) : WebApplicationFactory<Program>
+internal sealed class PostgreSqlApiFactory(string connectionString, string? keysPath = null) : WebApplicationFactory<Program>
 {
     public CaptureActivities Traces { get; } = new();
     public CaptureSink Logs { get; } = new();
@@ -21,12 +21,13 @@ internal sealed class PostgreSqlApiFactory(string connectionString) : WebApplica
         builder.UseEnvironment("Production");
         ApiFactory.ConfigureTestEmail(builder);
         builder.UseSetting("OpenTelemetry:OtlpEnabled", "false");
-        builder.UseSetting("DataProtection:KeysPath", string.Empty);
+        builder.UseSetting("DataProtection:KeysPath", keysPath ?? string.Empty);
         builder.ConfigureTestServices(services =>
         {
             // Producer tests inspect pending work. Consumer tests run the processor explicitly.
             services.Remove(services.Single(d => d.ImplementationType == typeof(WebApi.BackgroundServices.ConfirmationEmailWorker)));
-            services.AddDataProtection().UseEphemeralDataProtectionProvider();
+            if (keysPath is null)
+                services.AddDataProtection().UseEphemeralDataProtectionProvider();
             services.AddScoped<IConfirmationEmailSender, RecordingEmailSender>();
             services.AddSingleton<ILogEventSink>(Logs);
             services.AddControllers().AddApplicationPart(typeof(InfrastructureController).Assembly);
@@ -38,6 +39,7 @@ internal sealed class PostgreSqlApiFactory(string connectionString) : WebApplica
             new Dictionary<string, string?>
             {
                 ["DbProvider"] = "postgresql",
+                ["DataProtection:KeysPath"] = keysPath ?? string.Empty,
                 ["OpenTelemetry:OtlpEnabled"] = "false",
                 ["ConnectionStrings:Database"] = connectionString
             }));
