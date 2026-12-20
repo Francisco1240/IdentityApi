@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Routing;
 using Serilog;
+using Serilog.Core;
 using Serilog.Events;
 using Serilog.Formatting.Compact;
 
@@ -21,11 +22,25 @@ public static class LoggingConfiguration
             logger
                 .ReadFrom.Configuration(configuration)
                 .ReadFrom.Services(provider)
+                // Native debug messages include the peer endpoint or the unparsed header value.
+                .MinimumLevel.Override("Microsoft.AspNetCore.HttpOverrides.ForwardedHeadersMiddleware",
+                    LogEventLevel.Warning)
                 .Enrich.WithProperty("Application", "IdentityApi")
                 .Enrich.FromLogContext()
+                .Enrich.With(new ListeningAddressRedactor())
                 .Enrich.WithProperty("Environment", environment.EnvironmentName);
         }, preserveStaticLogger: true);
         return services;
+    }
+
+    private sealed class ListeningAddressRedactor : ILogEventEnricher
+    {
+        public void Enrich(LogEvent logEvent, ILogEventPropertyFactory propertyFactory)
+        {
+            if (logEvent.Properties.ContainsKey("address") &&
+                logEvent.Properties.GetValueOrDefault("SourceContext") is ScalarValue { Value: "Microsoft.Hosting.Lifetime" })
+                logEvent.AddOrUpdateProperty(propertyFactory.CreateProperty("address", "[redacted]"));
+        }
     }
 
     internal static string GetRouteTemplate(HttpContext context)

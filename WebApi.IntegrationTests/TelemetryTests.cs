@@ -1,11 +1,14 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Net;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using OpenTelemetry;
 using OpenTelemetry.Metrics;
+using OpenTelemetry.Instrumentation.AspNetCore;
 using OpenTelemetry.Trace;
 using Persistence.Email;
 
@@ -13,6 +16,65 @@ namespace WebApi.IntegrationTests;
 
 public sealed class TelemetryTests
 {
+    [Theory]
+    [InlineData("/health/live", 200, "/health/live")]
+    [InlineData("/private-redirect", 307, null)]
+    [InlineData("/private-missing", 404, null)]
+    [InlineData("/test/infrastructure/errors/private-value", 400, "test/infrastructure/errors/{type}")]
+    public async Task IncomingSpans_KeepRouteAndTimingWithoutPeerOrHeaderData(string path, int status, string? route)
+    {
+        var capture = new CaptureActivities();
+        var id = ActivityTraceId.CreateRandom();
+        var enriched = false;
+        await using var original = new ApiFactory();
+        await using var host = original.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("HTTPS_PORT", "443");
+            builder.UseSetting("ForwardedHeaders:Enabled", "true");
+            builder.UseSetting("ForwardedHeaders:KnownProxies:0", "192.0.2.10");
+            builder.ConfigureTestServices(services =>
+            {
+                // Simulate additional header capture and legacy semantic conventions.
+                services.Configure<AspNetCoreTraceInstrumentationOptions>(options =>
+                    options.EnrichWithHttpRequest = (span, _) =>
+                    {
+                        if (span.TraceId != id)
+                            return;
+                        enriched = true;
+                        foreach (var key in new[] { "client.address", "network.peer.address", "http.client_ip",
+                            "net.peer.ip", "net.host.ip", "http.target", "http.url", "http.host", "http.user_agent",
+                            "http.request.header.x_forwarded_for", "http.response.header.set_cookie" })
+                            span.SetTag(key, "private-tag");
+                    });
+                services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(capture));
+            });
+        });
+
+        var result = await host.Server.SendAsync(http =>
+        {
+            http.Connection.RemoteIpAddress = IPAddress.Parse("192.0.2.10");
+            http.Request.Host = new HostString("private-host.example");
+            http.Request.Path = path;
+            http.Request.QueryString = new QueryString("?private-key=private-value");
+            http.Request.Headers["traceparent"] = $"00-{id}-0123456789abcdef-01";
+            http.Request.Headers["X-Forwarded-For"] = "198.51.100.42";
+            http.Request.Headers["X-Forwarded-Proto"] = status == 307 ? "http" : "https";
+            http.Request.Headers.UserAgent = "private-agent";
+        }, TestContext.Current.CancellationToken);
+        Assert.Equal(status, result.Response.StatusCode);
+        var span = await capture.SingleServerSpanAsync(id, TestContext.Current.CancellationToken);
+        Assert.True(enriched);
+        Assert.Equal(route, span.GetTagItem("http.route"));
+        Assert.Equal("GET", span.GetTagItem("http.request.method"));
+        Assert.Equal(status, Convert.ToInt32(span.GetTagItem("http.response.status_code")));
+        Assert.True(span.Duration > TimeSpan.Zero);
+        foreach (var key in new[] { "url.path", "url.query", "server.address", "user_agent.original" })
+            Assert.Null(span.GetTagItem(key));
+        var data = string.Join(" ", span.DisplayName, span.StatusDescription, string.Join(" ", span.TagObjects));
+        foreach (var marker in new[] { "private-", "192.0.2.10", "198.51.100.42" })
+            Assert.DoesNotContain(marker, data);
+    }
+
     [Fact]
     public async Task NpgsqlFailure_RedactsExceptionEventsAndNonServerStatusBeforeExport()
     {
@@ -25,6 +87,9 @@ public sealed class TelemetryTests
         using var span = source.StartActivity("query", ActivityKind.Client);
         Assert.NotNull(span);
         span.SetTag("db.query.text", "SELECT 'private-marker'");
+        span.SetTag("server.address", "private-marker");
+        span.SetTag("db.npgsql.data_source", "tcp://private-marker:5432");
+        span.SetTag("db.response.status_code", "P0001");
         span.AddException(new IOException("private-marker"));
         span.SetStatus(ActivityStatusCode.Error, "private-marker");
         span.Stop();
@@ -33,6 +98,9 @@ public sealed class TelemetryTests
         Assert.Equal(ActivityStatusCode.Error, captured.Status);
         Assert.DoesNotContain("private-marker", captured.StatusDescription);
         Assert.Null(captured.GetTagItem("db.query.text"));
+        Assert.Null(captured.GetTagItem("server.address"));
+        Assert.Null(captured.GetTagItem("db.npgsql.data_source"));
+        Assert.Equal("P0001", captured.GetTagItem("db.response.status_code"));
         var tags = Assert.Single(captured.Events).Tags.ToDictionary();
         Assert.Equal(typeof(IOException).FullName, tags["exception.type"]);
         Assert.DoesNotContain("private-marker", string.Join(" ", tags));
@@ -114,10 +182,16 @@ public sealed class TelemetryTests
         using var response = await client.GetAsync("/health/live", TestContext.Current.CancellationToken);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var kestrel = new Meter("Microsoft.AspNetCore.Server.Kestrel");
+        var connections = kestrel.CreateCounter<long>("kestrel.test_connections");
+        connections.Add(1, new("server.address", "192.0.2.1"), new("network.transport", "tcp"));
+        connections.Add(1, new("server.address", "192.0.2.2"), new("network.transport", "tcp"));
         ConfirmationEmailMetrics.CleanupFinished(TimeSpan.FromMilliseconds(30), succeeded: true);
         ConfirmationEmailMetrics.CleanupFinished(TimeSpan.FromMilliseconds(50), succeeded: false);
         Assert.True(factory.Services.GetRequiredService<MeterProvider>().ForceFlush(5000));
         Assert.Contains("http.server.request.duration", capture.Names);
+        Assert.Equal(2, capture.Connections);
+        Assert.Equal(["network.transport"], capture.ConnectionTags);
         Assert.Contains("dotnet.process.memory.working_set", capture.Names);
         Assert.Contains("identity.activation.cleanup.duration", capture.Names);
         Assert.Contains("success", capture.CleanupOutcomes);
@@ -127,12 +201,23 @@ public sealed class TelemetryTests
     private sealed class CaptureMetricNames : BaseExporter<Metric>
     {
         public ConcurrentBag<string> Names { get; } = [];
+        public long Connections { get; private set; }
+        public List<string> ConnectionTags { get; } = [];
         public ConcurrentBag<string> CleanupOutcomes { get; } = [];
         public override ExportResult Export(in Batch<Metric> batch)
         {
             foreach (var metric in batch)
             {
                 Names.Add(metric.Name);
+                if (metric.Name == "kestrel.test_connections")
+                {
+                    foreach (ref readonly var point in metric.GetMetricPoints())
+                    {
+                        Connections += point.GetSumLong();
+                        foreach (var tag in point.Tags)
+                            ConnectionTags.Add(tag.Key);
+                    }
+                }
                 if (metric.Name != "identity.activation.cleanup.duration" || metric.Unit != "s")
                     continue;
                 foreach (ref readonly var point in metric.GetMetricPoints())

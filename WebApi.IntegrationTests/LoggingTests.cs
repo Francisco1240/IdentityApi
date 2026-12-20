@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Serilog;
@@ -13,6 +15,55 @@ namespace WebApi.IntegrationTests;
 
 public class LoggingTests
 {
+    [Fact]
+    public async Task ListeningEvent_KeepsDiagnosticWithoutBindingAddress()
+    {
+        await using var factory = new ApiFactory();
+        var logger = factory.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Microsoft.Hosting.Lifetime");
+        logger.LogInformation("Now listening on: {address}", "http://192.0.2.7:8080");
+        var entry = Assert.Single(factory.Sink.Events, e => e.Properties.ContainsKey("address"));
+        Assert.Equal("[redacted]", Scalar(entry, "address"));
+        Assert.DoesNotContain("192.0.2.7", Serialize([entry]));
+    }
+
+    [Fact]
+    public async Task ForwardingDiagnostics_DoNotExposeUnknownPeersOrMalformedHeadersAtDebug()
+    {
+        await using var factory = new ApiFactory();
+        await using var host = factory.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("ForwardedHeaders:Enabled", "true");
+            builder.UseSetting("ForwardedHeaders:KnownProxies:0", "192.0.2.10");
+            builder.UseSetting("Serilog:MinimumLevel:Override:Microsoft.AspNetCore.HttpOverrides", "Debug");
+        });
+
+        foreach (var peer in new[] { "192.0.2.99", "192.0.2.10" })
+        {
+            var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var result = await host.Server.SendAsync(http =>
+            {
+                http.Response.OnCompleted(() =>
+                {
+                    completed.SetResult();
+                    return Task.CompletedTask;
+                });
+                http.Connection.RemoteIpAddress = IPAddress.Parse(peer);
+                http.Request.Scheme = "https";
+                http.Request.Path = "/test/infrastructure/validation-errors";
+                http.Request.Headers["X-Forwarded-For"] = "malformed-private-header";
+                http.Request.Headers["X-Original-For"] = "original-private-header";
+                http.Request.Headers.UserAgent = "private-agent";
+            }, TestContext.Current.CancellationToken);
+            Assert.Equal(400, result.Response.StatusCode);
+            await completed.Task.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+        }
+
+        Assert.Equal(2, Completions(factory).Length);
+        var json = Serialize(factory.Sink.Events);
+        foreach (var marker in new[] { "192.0.2.", "private-header", "private-agent" })
+            Assert.DoesNotContain(marker, json);
+    }
+
     [Theory]
     [InlineData(ErrorType.Validation, 400, "Validation Error")]
     [InlineData(ErrorType.Unauthorized, 401, "Unauthorized")]

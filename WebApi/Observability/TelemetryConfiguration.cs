@@ -24,13 +24,16 @@ public static class TelemetryConfiguration
             {
                 tracing.AddAspNetCoreInstrumentation(options =>
                     {
-                        options.EnrichWithHttpResponse = (activity, response) =>
+                        options.EnrichWithHttpResponse = static (activity, _) =>
                         {
-                            // A rejected route value can be sensitive. Keep the route template.
-                            if (response.StatusCode >= StatusCodes.Status400BadRequest)
+                            // Keep only operational attributes. Host filtering can allow wildcard
+                            // hosts, and instrumentation can read headers before proxy validation.
+                            foreach (var tag in activity.TagObjects.ToArray())
                             {
-                                activity.SetTag("url.path", null);
-                                activity.SetTag("url.query", null);
+                                if (tag.Key is not ("http.route" or "http.request.method" or "http.response.status_code"
+                                    or "http.method" or "http.status_code" or "error.type"
+                                    or "network.protocol.name" or "network.protocol.version" or "url.scheme"))
+                                    activity.SetTag(tag.Key, null);
                             }
                         };
                     })
@@ -45,6 +48,9 @@ public static class TelemetryConfiguration
             {
                 metrics.AddMeter("Microsoft.AspNetCore.Hosting", "Microsoft.AspNetCore.Server.Kestrel",
                     "Microsoft.AspNetCore.RateLimiting", "System.Runtime", Persistence.Email.ConfirmationEmailMetrics.MeterName);
+                // Kestrel reports the local listener address. Exemplars can carry excluded dimensions.
+                metrics.AddView("kestrel.*", new MetricStreamConfiguration { ExcludedTagKeys = ["server.address"] })
+                    .SetExemplarFilter(ExemplarFilterType.AlwaysOff);
                 if (exportEnabled)
                     metrics.AddOtlpExporter();
             });

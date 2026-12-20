@@ -385,7 +385,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The Docker-free suite has 198 cases. Selected areas are listed below.
+The Docker-free suite has 204 cases. Selected areas are listed below.
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
@@ -394,13 +394,13 @@ The Docker-free suite has 198 cases. Selected areas are listed below.
 | User request limits | 13 | IP and endpoint isolation, concurrency, health independence, body limits, startup validation and rejection privacy |
 | Application.UnitTests | 8 | Scoped dispatch, validation, registration result preservation after commit and command privacy |
 | ResendEmailConfirmation handler | 6 | Validation, normalization of surrounding whitespace, scheduling errors, cancellation and command privacy |
-| HTTP logging | 12 | Safe route templates, sanitized binding errors, payload/query exclusion, generic errors and fallback, correlation, host isolation, levels, properties and scopes |
+| HTTP logging | 14 | Safe route templates, listener and proxy diagnostics, sanitized binding errors, payload/query exclusion, generic errors and fallback, correlation, host isolation, levels, properties and scopes |
 | HTTP registration | 4 | Uniform 204, validation order, sanitized failures, cache policy, credential privacy and OpenAPI |
 | HTTP activation | 3 | Single-use 204, uniform invalid-link errors, cache policy, credential privacy and OpenAPI |
 | HTTP confirmation email resend | 4 | 204 and 503, validation errors, request cancellation, cache policy, address privacy and OpenAPI |
 | HTTP error mapping | 9 | Five client error mappings, multiple validation errors, sanitized server failures, trace correlation and log checks |
 | Health checks | 7 | Liveness independence, readiness and native 503 responses, logging levels and correlation |
-| HTTP and database telemetry | 4 | Incoming context propagation, Serilog correlation, HTTP and Npgsql error privacy, native HTTP/runtime metrics |
+| HTTP and database telemetry | 8 | Incoming context propagation, Serilog correlation, proxy and legacy attribute privacy across HTTP statuses, Npgsql error privacy, native HTTP/runtime metrics |
 | Identity composition/model | 3 | Scoped managers/stores/context, Guid keys, unique email index, job schema and uniqueness and snapshot consistency without a database connection |
 | Identity policies | 8 | ASCII/Unicode length boundaries, spaces, native hashing, unique-email option and unrestricted username character set |
 | Email confirmation tokens | 5 | Native provider and lifetime, tampering, user/purpose/stamp binding, expiration and key persistence across isolated hosts |
@@ -480,7 +480,15 @@ OTEL_EXPORTER_OTLP_TIMEOUT=5000
 
 Use a real receiver and external secrets for any OTLP authentication headers. Compose does not automatically forward these settings from the host or .env. An explicit absolute HTTP(S) endpoint is required when enabled; backend reachability is not an API readiness dependency. SDK sampling, batching and timeouts apply.
 
-Incoming HTTP error spans omit `url.path` and `url.query` while retaining the matched route template and HTTP status. Other HTTP spans may contain URLs. Npgsql spans omit `db.query.text` before export. Exception events receive safe message and stack placeholders at creation. Error status descriptions are sanitized while preserving the exception type, SQLSTATE when available, timing and trace correlation.
+Serilog sets the native `Microsoft.AspNetCore.HttpOverrides.ForwardedHeadersMiddleware` category to Warning even when the parent category is set to Debug. Its debug messages can include the peer endpoint or a malformed header verbatim. Warnings, errors and the application's structured request completions remain available. Keep separate proxy access logs and framework request logging free of raw headers and URLs.
+
+For every incoming HTTP response, including redirects and errors, `EnrichWithHttpResponse` keeps only the route template, method, status, error type and basic protocol attributes on the server span. Timing and trace correlation remain intact. The allowlist excludes IPs, concrete paths, queries, user agents, header attributes and their legacy equivalents. It also excludes `server.address` even with restrictive `AllowedHosts` because instrumentation can read Host before validation. Review any new span attributes before allowing them. Outgoing HttpClient spans have separate instrumentation and may contain URLs.
+
+The Serilog startup event reports a redacted listening address. Use the configured endpoint for probes and launch tooling. Kestrel metrics aggregate across listener addresses while retaining other dimensions.
+
+IdentityApi disables exemplars for all metrics because a sampled measurement can retain attributes excluded from aggregation. Counters and histograms remain available, but operators lose the direct link from a metric sample to an individual trace. Use trace and span IDs to correlate logs with traces.
+
+Npgsql spans omit `db.query.text`, `server.address` and `db.npgsql.data_source` before export. Exception events receive safe message and stack placeholders at creation. Error status descriptions are sanitized while preserving the exception type, SQLSTATE when available, timing and trace correlation.
 
 EF Core's default `SaveChangesFailed` log includes the exception twice, as an object and as formatted text. ApplicationDbContext replaces only that event with a structured Serilog error containing the underlying exception type and SQLSTATE when available. Optimistic concurrency keeps its separate EF diagnostic. Keep sensitive-data logging disabled. Other EF diagnostics can contain SQL, so parameterize commands and keep credentials and personal data out of SQL literals, tags and logs.
 
@@ -498,7 +506,7 @@ Registration and resend persist work without waiting for SMTP. Recipient and sha
 
 **Activation links.** The frontend is still pending. Use HTTPS and keep fragments and request bodies out of analytics, proxy logs and traces. Measure timing differences between invalid links and missing accounts before public exposure.
 
-Delivery metrics work independently of HTTP traces. Verify telemetry redaction and monitoring in the deployed environment. Local checks did not include an external OTLP collector.
+Delivery metrics work independently of HTTP traces. Local validation inspected OTLP traces and metrics received over HTTP/protobuf from Kestrel behind a temporary reverse proxy. External instrumentation agents, proxy access logs and collector processors can capture or reintroduce addresses, headers and URLs outside IdentityApi's sanitization. Inspect the final data at the destination after deployment and whenever those components change.
 
 `/health/live` checks only process availability. `/health/ready` reuses ApplicationDbContext connectivity and returns native Healthy/Unhealthy text with 200/503. Neither endpoint checks business behavior or pending migrations. Development migrations run before the endpoints become available. No custom retry policy, health publisher, container-level API healthcheck or automatic restart mechanism is configured.
 

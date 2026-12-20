@@ -29,6 +29,8 @@ internal sealed class NpgsqlTraceSanitizer : BaseProcessor<Activity>
             return;
 
         activity.SetTag("db.query.text", null);
+        activity.SetTag("server.address", null);
+        activity.SetTag("db.npgsql.data_source", null);
         // Npgsql also uses exception.Message as the status for non-PostgreSQL failures.
         if (activity.Status == ActivityStatusCode.Error)
             activity.SetStatus(ActivityStatusCode.Error, "Database operation failed.");
