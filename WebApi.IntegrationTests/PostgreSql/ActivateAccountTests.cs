@@ -6,6 +6,7 @@ using Application.Users.ActivateAccount;
 using Domain.Shared;
 using Mediator;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -21,6 +22,53 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
 {
     private const string Password = "synthetic password for activation";
     private static CancellationToken Cancellation => TestContext.Current.CancellationToken;
+
+    private sealed class ActivationClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    [Fact]
+    public async Task Activation_RequiresTimeStrictlyBeforeStoredRegistrationExpiry()
+    {
+        using var observer = fixture.Services.CreateScope();
+        var db = observer.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var clock = new ActivationClock();
+        await using var factory = new PostgreSqlApiFactory(db.Database.GetConnectionString()!);
+        await using var host = factory.WithWebHostBuilder(builder =>
+            builder.ConfigureTestServices(services => services.AddSingleton<TimeProvider>(clock)));
+
+        // Only vary the application's eligibility clock. Keep the native token fresh.
+        foreach (var offset in new[] { -1, 0, 1 })
+        {
+            await WithAccountAsync(async (id, code) =>
+            {
+                var before = await db.Users.AsNoTracking().SingleAsync(u => u.Id == id, Cancellation);
+                clock.Now = before.RegistrationExpiresAtUtc!.Value.AddMicroseconds(offset);
+                using var scope = host.Services.CreateScope();
+                var result = await scope.ServiceProvider.GetRequiredService<ISender>()
+                    .Send(new ActivateAccountCommand(id, code, Password), Cancellation);
+                var after = await db.Users.AsNoTracking().SingleAsync(u => u.Id == id, Cancellation);
+                if (offset < 0)
+                {
+                    Assert.True(result.IsSuccess);
+                    Assert.True(after.EmailConfirmed);
+                    Assert.NotNull(after.PasswordHash);
+                    Assert.Null(after.RegistrationExpiresAtUtc);
+                }
+                else
+                {
+                    AssertInvalid(result);
+                    Assert.False(after.EmailConfirmed);
+                    Assert.Null(after.PasswordHash);
+                    Assert.Equal(before.RegistrationExpiresAtUtc, after.RegistrationExpiresAtUtc);
+                    Assert.Equal(before.SecurityStamp, after.SecurityStamp);
+                    Assert.Equal(before.ConcurrencyStamp, after.ConcurrencyStamp);
+                }
+            }, host.Services);
+        }
+    }
 
     [Fact]
     public async Task Repeat_DoesNotWriteAgainAndObservesStampChangesFromOtherScopes()
@@ -177,9 +225,9 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture)
         });
     }
 
-    private async Task WithAccountAsync(Func<Guid, string, Task> test)
+    private async Task WithAccountAsync(Func<Guid, string, Task> test, IServiceProvider? services = null)
     {
-        using var scope = fixture.Services.CreateScope();
+        using var scope = (services ?? fixture.Services).CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var email = $"confirm-{Guid.NewGuid():N}@example.test";
         var user = new ApplicationUser { RegistrationExpiresAtUtc = DateTimeOffset.UtcNow.AddDays(1), Email = email, UserName = email };

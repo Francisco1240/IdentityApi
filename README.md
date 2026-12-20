@@ -108,7 +108,7 @@ The equivalent environment settings include `ForwardedHeaders__Enabled=true` and
 4. **4.5.4 — Background delivery** (implemented). Each instance processes one job at a time using recoverable PostgreSQL reservations.
 5. **4.5.5 — Delivery safeguards.** Persistent attempt history, recipient cooldowns, shared SMTP budgets, bounded retries, recovery of uncertain deliveries, global queue capacity, retention and delivery metrics are active.
 6. **4.5.6 — Deployment checks.** Local integration, privacy and load checks completed. Specialist timing assessment remains mandatory before public exposure or commercialization.
-7. **4.5.7 — Recovery and release verification.** Exercise restarts and concurrency and document delivery guarantees.
+7. **4.5.7 and 4.6 — Recovery and release verification.** See the [combined validation and recovery procedure](#combined-validation-and-recovery-procedure) for the local evidence and remaining release requirements.
 
 ## Account activation (Phase 4.5.2)
 
@@ -538,6 +538,31 @@ The final check found none of the synthetic sensitive markers in Serilog output 
 The producer lock serializes admission across all replicas. Adding API processes does not remove this bottleneck. Monitor PostgreSQL lock waits alongside request latency, 429/503 rates, queue occupancy and the age of pending work. Preserve atomic admission when investigating slowdowns.
 
 Phase 4.5.6.3 used two local Kestrel processes and PostgreSQL 18.7. In 6,048 measured resend requests against already queued work, the capacity check averaged under 0.5 ms in each run at 4,000, 4,750 and 5,000 active jobs. With eight concurrent requests at 80–95% occupancy, the advisory lock statement averaged about 31–38 ms. At 100%, early 503 responses did less work. Admission resumed when workers released slots. These local figures describe this workload only. The benchmark raised HTTP window limits after testing the defaults separately.
+
+## Combined validation and recovery procedure
+
+Phases 4.5.7.4, 4.5.7.5 and 4.6 combine the earlier concurrency, crash, ambiguous commit and capacity checks with a local recovery exercise. Two Release Kestrel processes ran in Development behind a temporary HTTPS reverse proxy with PostgreSQL 18.7, controlled loopback SMTP and a local OTLP receiver. The exercise used a one-job capacity, shorter delivery intervals and synthetic accounts. These settings were confined to the exercise.
+
+- The proxy handled 39 requests across all three user routes, OpenAPI and both health checks. Checks included empty 204 responses, invalid input and replay, 16 KiB enforcement, unsupported media types, local 429 responses, an injected persistence failure (500) and shared saturation (503). Activation and readiness remained available at capacity.
+- After stopping both replicas, a logical dump was restored into a new database. User, job, attempt and migration records matched the snapshot. Both replicas restarted with a copy of the original key ring, the same recipient HMAC key and matching policies. The stored password hash survived. A still-valid link worked once across replicas and an already consumed link stayed invalid. The scheduled retry respected its stored deadline. The uncertain delivery was not automatically resent. Recipient quota and cooldown still suppressed requests.
+- The idempotent EF script ran twice on a fresh database and twice on a populated prior schema. All eight migrations were recorded once and the existing reservation survived the upgrade.
+- No selected synthetic markers were found in the 83 captured application log lines, 112 OTLP trace batches or 131 metric batches. HTTP route templates, status attributes and delivery and rate limit metrics remained visible. This was a local sample. Review the actual ingress, collector and storage pipeline separately.
+
+### Clock and expiry checks
+
+Registration and activation use the application UTC clock. Identity validates token lifetime separately. PostgreSQL timestamps govern reservations, attempt windows and scheduled work. The activation regression test varies the application clock around the stored expiry with a fresh token. Eligibility requires a time strictly before expiry. At the deadline and one microsecond later the account must remain unchanged. This check concerns eligibility at validation time, not the eventual commit time.
+
+Synchronize every application and database host to reliable UTC sources. Monitor offset and time jumps, including after failover. Compare PostgreSQL `clock_timestamp()` with UTC readings bracketing the query and check the host clocks independently. The local checks sampled HTTP dates and database time on one machine. They do not establish a safe drift tolerance across machines. A slow clock can extend eligibility and a fast clock can reject valid links early.
+
+### Coordinated restore
+
+1. Stop admission and all replicas, including consumers. Isolate the failed primary to prevent concurrent writes. Record the recovery point and any gap in delivery or identity history. Preserve available evidence of SMTP acceptance without collecting message bodies or credentials.
+2. Restore a consistent PostgreSQL backup into an isolated target. Check migration history, user and credential state, active jobs, locks, retry deadlines and attempt history before starting the API. Apply only reviewed migrations appropriate for the deployed binary.
+3. Restore the environment's protected Data Protection ring, retained keys and access to their encryption material. Preserve revocations. Verify `IdentityApi` as the application name, the activation purpose, the original `ConfirmationEmailPolicy:RecipientHashKey` secret version, shared policies and the trusted activation URL. Verify secret references without printing their values.
+4. Reconcile changes after the snapshot before enabling workers. An older restore can revive consumed links, undo password or account changes, lose quota history or make already submitted mail appear pending. Resolve these discrepancies against trusted records. Keep affected accounts and jobs isolated if reconciliation is incomplete. Do not clear reservations or blindly replay SMTP. Restored authorizations with no result follow the existing uncertain-delivery recovery rules.
+5. Verify UTC synchronization. Rehearse readiness, queue recovery and cross-replica activation on an isolated test copy with synthetic recipients and controlled SMTP. Workers start with the host. Never direct live pending jobs to a test sink, since acceptance would mark them sent. Once the recovered target is reconciled and its real SMTP configuration verified, start one replica with ingress restricted. Check readiness and delivery outcomes before bringing up the other replicas and reopening admission. Monitor failed jobs, queue age, quotas and unknown outcomes.
+
+This exercise used a coordinated stop and a consistent snapshot. Production still needs tested encrypted backups, key recovery and propagation, failover and point-in-time recovery drills, and measured recovery time and data loss objectives. SMTP acceptance cannot be rolled back with PostgreSQL. The specialist timing assessment and common or compromised password checks remain pending.
 
 ## Health and production limitations
 
