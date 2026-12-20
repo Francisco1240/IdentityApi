@@ -464,6 +464,14 @@ dotnet test --solution IdentityApi.sln --configuration Release --no-build
 
 CI retains restore, Release build and the full suite on pushes and pull requests. TestServer does not validate real TLS, Kestrel networking or the Compose deployment. Counts reflect the infrastructure and Identity foundation, not the original 76 sample-domain cases.
 
+### PostgreSQL recovery and ambiguous commits (Phase 4.5.7.2)
+
+Tests interrupted registration with its outbox job, renewal with job replacement, activation, SMTP authorization and delivery completion. A deferred trigger terminated the session before commit. In separate cases a local relay withheld the successful reply until PostgreSQL reported an idle session, then disconnected the client. Independent database reads verified rollback in the first case and the complete change in the second. No partial writes, orphaned registrations or duplicate jobs were observed.
+
+A connection error alone cannot tell the caller whether PostgreSQL committed. Reconcile persisted state before considering a retry. The tests do not establish that replaying an ambiguous transaction is safe.
+
+Rolled-back authorization consumed no quota. When authorization committed but its reply was lost, one attempt counted against quota and the worker did not start SMTP. After lease expiry, recovery marked that attempt `DeliveryUnknown` without resending. The same recovery applied when a prolonged database outage prevented recording acceptance by the test sender. A committed acceptance remained `Sent` despite a lost reply. These checks do not guarantee exactly-once SMTP delivery.
+
 ## Logging, errors and telemetry
 
 Serilog remains the only log provider. Both bootstrap and host loggers use `Application=IdentityApi`; each host owns its logger without replacing the global static logger. Configuration controls levels and compact JSON console output. Startup failures produce a nonzero exit code.
