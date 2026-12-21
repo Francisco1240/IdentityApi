@@ -22,6 +22,10 @@ public static class LoggingConfiguration
             logger
                 .ReadFrom.Configuration(configuration)
                 .ReadFrom.Services(provider)
+                .MinimumLevel.Override("OpenIddict", LogEventLevel.Error)
+                .MinimumLevel.Override("Microsoft.AspNetCore.Identity", LogEventLevel.Error)
+                .MinimumLevel.Override("Microsoft.AspNetCore.Authentication", LogEventLevel.Warning)
+                .MinimumLevel.Override("Microsoft.AspNetCore.Mvc.ModelBinding", LogEventLevel.Warning)
                 // Native debug messages include the peer endpoint or the unparsed header value.
                 .MinimumLevel.Override("Microsoft.AspNetCore.HttpOverrides.ForwardedHeadersMiddleware",
                     LogEventLevel.Warning)
@@ -37,6 +41,9 @@ public static class LoggingConfiguration
     {
         public void Enrich(LogEvent logEvent, ILogEventPropertyFactory propertyFactory)
         {
+            if (logEvent.Properties.GetValueOrDefault("RequestPath") is ScalarValue { Value: string path } &&
+                path.StartsWith("/api/admin/", StringComparison.OrdinalIgnoreCase))
+                logEvent.AddOrUpdateProperty(propertyFactory.CreateProperty("RequestPath", "/api/admin/[redacted]"));
             if (logEvent.Properties.ContainsKey("address") &&
                 logEvent.Properties.GetValueOrDefault("SourceContext") is ScalarValue { Value: "Microsoft.Hosting.Lifetime" })
                 logEvent.AddOrUpdateProperty(propertyFactory.CreateProperty("address", "[redacted]"));

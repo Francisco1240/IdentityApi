@@ -15,10 +15,21 @@ public sealed class AdministrationValidationTests
         using var scope = factory.Services.CreateScope();
         var actions = scope.ServiceProvider.GetRequiredService<IActionDescriptorCollectionProvider>();
         Assert.DoesNotContain(actions.ActionDescriptors.Items,
-            a => a.AttributeRouteInfo?.Template?.Contains("admin", StringComparison.OrdinalIgnoreCase) == true);
+            a => a.AttributeRouteInfo?.Template is string route &&
+                (route.StartsWith("api/admin", StringComparison.OrdinalIgnoreCase) ||
+                 route.StartsWith("connect/", StringComparison.OrdinalIgnoreCase)));
 
         var sender = scope.ServiceProvider.GetRequiredService<ISender>();
         var token = TestContext.Current.CancellationToken;
+        using var client = factory.CreateClient();
+        foreach (var path in new[] { "/api/admin/roles", "/account/login", "/connect/authorize",
+                     "/.well-known/openid-configuration" })
+        {
+            using var response = await client.GetAsync(path, token);
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, response.StatusCode);
+        }
+        using var exchange = await client.PostAsync("/connect/token", null, token);
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, exchange.StatusCode);
         var id = Guid.NewGuid();
         foreach (var name in new[] { null, " ", "a\0b", "a\nb", new string('x', 257), "\ud800" })
         {

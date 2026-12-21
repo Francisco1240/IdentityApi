@@ -37,6 +37,15 @@ namespace Persistence
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             base.OnModelCreating(modelBuilder);
+            modelBuilder.UseOpenIddict<Guid>();
+            modelBuilder.Entity<SecurityAuditEvent>(audit =>
+            {
+                audit.ToTable("SecurityAuditEvents");
+                audit.HasIndex(e => e.OccurredAtUtc);
+                audit.Property(e => e.Action).HasMaxLength(64);
+                audit.Property(e => e.Client).HasMaxLength(128);
+                audit.Property(e => e.TraceId).HasMaxLength(32);
+            });
             modelBuilder.ApplyConfigurationsFromAssembly(AssemblyReference.Assembly);
         }
     }

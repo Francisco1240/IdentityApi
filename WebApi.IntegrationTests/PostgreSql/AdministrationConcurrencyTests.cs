@@ -36,10 +36,53 @@ public sealed class AdministrationConcurrencyTests(PostgreSqlFixture fixture) : 
         Assert.Equal(winner.Value, Assert.Single(roles.Value.Items));
     }
 
+    [Fact]
+    public async Task SimultaneousRenames_OnlyOneVersionWins()
+    {
+        using var setup = Api.Services.CreateScope();
+        var (_, id) = await SeedAsync(setup);
+        var gate = new RoleGate();
+        async Task<Result> Rename(string name)
+        {
+            using var scope = Api.Services.CreateScope();
+            scope.ServiceProvider.GetRequiredService<RoleManager<ApplicationRole>>().RoleValidators.Add(gate);
+            return await scope.ServiceProvider.GetRequiredService<ISender>().Send(new RenameRoleCommand(id, name), Token);
+        }
+        var results = await Task.WhenAll(Rename("first"), Rename("second"));
+        Assert.Single(results, r => r.IsSuccess);
+        Assert.Equal(Error.Conflict, Assert.Single(results, r => r.IsFailure).Error);
+        var role = await setup.ServiceProvider.GetRequiredService<ISender>().Send(new GetRoleByIdQuery(id), Token);
+        Assert.Equal(results[0].IsSuccess ? "first" : "second", role.Value.Name);
+    }
+
+    [Fact]
+    public async Task DeletionAfterRenameValidation_CannotRecreateDeletedRole()
+    {
+        using var setup = Api.Services.CreateScope();
+        var (_, id) = await SeedAsync(setup);
+        using var worker = Api.Services.CreateScope();
+        var gate = new RoleGate();
+        worker.ServiceProvider.GetRequiredService<RoleManager<ApplicationRole>>().RoleValidators.Add(gate);
+        var rename = worker.ServiceProvider.GetRequiredService<ISender>()
+            .Send(new RenameRoleCommand(id, "obsolete"), Token).AsTask();
+        var sender = setup.ServiceProvider.GetRequiredService<ISender>();
+        try
+        {
+            await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(15), Token);
+            Assert.True((await sender.Send(new DeleteRoleCommand(id), Token)).IsSuccess);
+        }
+        finally { gate.Release.TrySetResult(); }
+        Assert.Equal(Error.Conflict, (await rename).Error);
+        Assert.Equal(AdministrationErrors.RoleMissing, (await sender.Send(new GetRoleByIdQuery(id), Token)).Error);
+    }
+
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task InFlightAssignment_SerializesDeletionAndDuplicateAssignment(bool delete)
+    [InlineData("delete")]
+    [InlineData("assign")]
+    [InlineData("rename")]
+    [InlineData("revoke")]
+    [InlineData("double-revoke")]
+    public async Task InFlightMembership_SerializesCompetingOperations(string operation)
     {
         using var setup = Api.Services.CreateScope();
         var (user, role) = await SeedAsync(setup);
@@ -52,15 +95,24 @@ public sealed class AdministrationConcurrencyTests(PostgreSqlFixture fixture) : 
         var pid = ((NpgsqlConnection)waiting.Database.GetDbConnection()).ProcessID;
 
         var assign = new AssignRoleCommand(user, role);
-        var writer = first.ServiceProvider.GetRequiredService<ISender>().Send(assign, Token).AsTask();
+        var revoke = new RevokeRoleCommand(user, role);
+        var sender1 = first.ServiceProvider.GetRequiredService<ISender>();
+        if (operation == "double-revoke")
+            Assert.True((await setup.ServiceProvider.GetRequiredService<ISender>().Send(assign, Token)).IsSuccess);
+        var writer = operation == "double-revoke" ? sender1.Send(revoke, Token).AsTask() : sender1.Send(assign, Token).AsTask();
         var observer = setup.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         Task<Result> competitor;
         try
         {
             await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(15), Token);
             var sender = second.ServiceProvider.GetRequiredService<ISender>();
-            competitor = delete ? sender.Send(new DeleteRoleCommand(role), Token).AsTask()
-                                : sender.Send(assign, Token).AsTask();
+            competitor = operation switch
+            {
+                "delete" => sender.Send(new DeleteRoleCommand(role), Token).AsTask(),
+                "rename" => sender.Send(new RenameRoleCommand(role, "renamed"), Token).AsTask(),
+                "assign" => sender.Send(assign, Token).AsTask(),
+                _ => sender.Send(revoke, Token).AsTask()
+            };
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(15));
             while (!await observer.Database.SqlQuery<bool>(
@@ -78,10 +130,17 @@ public sealed class AdministrationConcurrencyTests(PostgreSqlFixture fixture) : 
 
         Assert.True((await writer).IsSuccess);
         var result = await competitor;
-        if (delete)
+        if (operation == "delete")
             Assert.Equal(AdministrationErrors.RoleInUse, result.Error);
         else
             Assert.True(result.IsSuccess);
+        if (operation is "revoke" or "double-revoke")
+        {
+            Assert.False(await observer.UserRoles.AnyAsync(Token));
+            return;
+        }
+        if (operation == "rename")
+            Assert.Equal("renamed", await observer.Roles.Select(r => r.Name).SingleAsync(Token));
         var link = await observer.UserRoles.SingleAsync(Token);
         Assert.Equal((user, role), (link.UserId, link.RoleId));
     }
@@ -129,13 +188,15 @@ public sealed class AdministrationConcurrencyTests(PostgreSqlFixture fixture) : 
 
     private sealed class RoleGate : IRoleValidator<ApplicationRole>
     {
-        private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int arrivals;
 
         public async Task<IdentityResult> ValidateAsync(RoleManager<ApplicationRole> manager, ApplicationRole role)
         {
-            if (Interlocked.Increment(ref arrivals) == 2) ready.TrySetResult();
-            await ready.Task.WaitAsync(TimeSpan.FromSeconds(15), Token);
+            Entered.TrySetResult();
+            if (Interlocked.Increment(ref arrivals) == 2) Release.TrySetResult();
+            await Release.Task.WaitAsync(TimeSpan.FromSeconds(15), Token);
             return IdentityResult.Success;
         }
     }

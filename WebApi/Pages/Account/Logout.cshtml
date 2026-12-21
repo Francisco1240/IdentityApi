@@ -1,0 +1,7 @@
+@page "/account/logout"
+@model WebApi.Pages.Account.LogoutModel
+<!doctype html>
+<html lang="en"><head><title>Sign out</title></head><body>
+<form method="post">@Html.AntiForgeryToken()<button>Sign out</button></form>
+<form method="post" action="/account/logout?handler=All">@Html.AntiForgeryToken()<button>Sign out everywhere</button></form>
+</body></html>

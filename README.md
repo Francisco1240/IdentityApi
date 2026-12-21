@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Francisco1240/IdentityApi/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Francisco1240/IdentityApi/actions/workflows/ci.yml)
 
-IdentityApi derives from ApiBase v1.4.0. The Country/Person sample domain and its HTTP endpoints have been removed. ASP.NET Core Identity now provides the user/role persistence foundation; authentication endpoints and OpenIddict are not implemented. This is a development baseline, not a production deployment configuration.
+IdentityApi derives from ApiBase v1.4.0. ASP.NET Core Identity manages users, activation, credentials and global roles. Phase 6 adds an opt-in OpenIddict server and protected administration. Keep the default deployment isolated until the production checks below are complete.
 
 **Deployment of phases 4.5.3 and 4.5.4.** Deploy the outbox producer and consumer together after both schema migrations. Stop direct-send instances before starting workers. HTTP requests only schedule work.
 
@@ -24,7 +24,7 @@ Domain retains Result, Error, ErrorType and validation results. Application reta
 
 Persistence owns ApplicationUser and ApplicationRole, both with Guid identifiers generated on construction. ApplicationDbContext inherits IdentityDbContext<ApplicationUser, ApplicationRole, Guid>, calls the base model configuration first, and retains assembly configuration scanning. AddPersistence registers AddIdentityCore, AddRoles and AddEntityFrameworkStores with the policies described below. Microsoft.AspNetCore.Identity.EntityFrameworkCore 10.0.16 is referenced directly only by Persistence. Domain and Application remain independent of Identity, EF Core and Npgsql types. Persistence implements the Application-owned contract through its new inward project reference.
 
-Passwords must contain 15 to 128 Unicode scalar values (code points, not UTF-16 units or grapheme clusters). A single length validator replaces the default validator, with no digit, case, symbol or distinct-character requirements. Spaces (including all-space input) and Unicode are accepted without trimming, normalization or truncation. Identity retains its native PasswordHasher and hash verification. No custom lockout or authorization policy is configured. There are no seeded accounts, extra profile fields, SignInManager registration, cookies, JWT or built-in Identity endpoints. The sample repositories, IRepository, IUnitOfWork, UnitOfWork and Scrutor scanning remain removed. Future identity operations should introduce only the application contracts they actually need, without exposing framework managers or IdentityResult to the inner layers.
+Passwords must contain 15 to 128 Unicode scalar values (code points, not UTF-16 units or grapheme clusters). A single length validator replaces the default validator, with no digit, case, symbol or distinct-character requirements. Spaces (including all-space input) and Unicode are accepted without trimming, normalization or truncation. Identity retains its native PasswordHasher and hash verification. There are no seeded accounts. Application contracts keep Identity managers, framework results and persistence types out of the inner layers.
 
 **Pending before production — common and compromised passwords.** Add a second `IPasswordValidator<ApplicationUser>` that compares the full password against a maintained blocklist during registration and password changes. Document the source, license and refresh process. Include breached passwords and at least 3,000 frequent values compatible with the length policy. Preserve the native hasher and avoid logging passwords or hashes. This check is not implemented. See [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html#passwordver) and [OWASP ASVS 6.2.4 and 6.2.12](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x15-V6-Authentication.md).
 
@@ -393,7 +393,7 @@ The local PostgreSQL role created by the official image is administrative. Produ
 
 ## Phase 5 — internal user and global role administration
 
-Only trusted in-process code can invoke the new Mediator requests. There are no administrative routes, administrative credentials or default grants. The requests do not authenticate a caller. Never forward untrusted requests to them without authorization.
+With OAuth off, only trusted in-process code can invoke these Mediator requests. With OAuth on, the same requests require an authenticated administrative actor. No default grants are created.
 
 - `GetUsersQuery`, `GetUserByIdQuery`, `GetRolesQuery`, `GetRoleByIdQuery` and `GetUsersByRoleQuery` return projected DTOs without hashes, stamps or tokens. Email is personal data. Do not log DTOs or commands.
 - Pages start at 1, default to 20 items and accept 1–100. Offset overflow is rejected. Ordering uses normalized email or role name followed by ID. Counts and items are separate reads under READ COMMITTED. Concurrent changes can shift page boundaries. User detail includes all current roles.
@@ -402,7 +402,82 @@ Only trusted in-process code can invoke the new Mediator requests. There are no 
 
 Use a clean scoped context for each command. Unrelated pending writes cause a conflict. Failed operations return stable application errors. A lost commit reply can still leave a committed change. Reconcile current state before repeating a write. Registration and email delivery remain separate.
 
-Before exposing administration, implement authentication and authorization, protected roles, delegation boundaries, self-escalation and last-administrator protection, actor auditing, revocation of stale privileges and HTTP version preconditions. Role names alone confer no administrative authority. All memberships are global, without product or tenant isolation.
+Role names alone confer no administrative authority. All memberships are global, without product or tenant isolation. Never delegate an ordinary role that a downstream application interprets as a platform administrator.
+
+## Phase 6 — OpenIddict and protected administration
+
+### Coordinated deployment
+
+OpenIddict 7.10.1 runs in WebApi with EF Core 10 and PostgreSQL in Persistence. The integration uses the server, ASP.NET Core validation, local server integration and EF stores. The explicit Microsoft.Bcl.Cryptography 10.0.16 reference supersedes vulnerable transitive 10.0.2 (GHSA-jhxf-6qff-p2jg).
+
+1. Back up PostgreSQL, the Data Protection ring, both OAuth certificates with private keys, the recipient HMAC secret and deployment configuration together. Review the upgrade script from `AddConfirmationEmailAttempts` to `OpenIddictAndSecurityAudit`. Apply it once with migration credentials before starting the new replicas. The four OpenIddict tables and `SecurityAuditEvents` share the existing database. Down discards these records.
+2. Keep `OAuth__Enabled=false` until TLS, proxy trust, exact AllowedHosts, clock synchronization and the external HTTPS issuer are configured consistently. This switch hides account pages and protocol and administrative controllers. Public registration, activation, resend and health endpoints remain available. Keep ingress closed to untrusted callers during provisioning.
+3. Mount a persistent, protected Data Protection ring shared by replicas at `DataProtection__KeysPath`. It protects cookies, activation links, MFA setup and per-user encrypted authenticator seeds. A lost ring can prevent MFA sign-in. Never fall back to an unprotected seed.
+4. Supply different RSA signing and encryption PFX files via `OAuth__Signing__Path` and `OAuth__Encryption__Path` with their respective `__Password` secrets. Use managed private key storage or protected files, preferably RSA 3072 or stronger. TLS uses a separate certificate. Development alone may opt into `OAuth__DevelopmentCertificates=true`. Rotate before expiry using `PreviousSigning` and `PreviousEncryption` with the same structure. Ensure every node trusts both sets before switching issuance. Account for OpenIddict certificate selection, JWKS cache duration, token lifetime and clock skew. Retire old credentials only after dependent artifacts are no longer valid.
+5. Configure the issuer as an HTTPS origin. Provision first-party clients once from a restricted operator environment. Example environment keys, without secrets:
+
+```text
+OAuth__Enabled=true
+OAuth__Issuer=https://identity.example.test
+OAuth__Clients__portal__Kind=Public
+OAuth__Clients__portal__RedirectUri=https://portal.example.test/callback
+OAuth__Clients__portal__LogoutUri=https://portal.example.test/signed-out
+OAuth__Clients__portal__Refresh=true
+OAuth__BrowserOrigins__0=https://portal.example.test
+OAuth__Resources__reports.read=reports-api
+OAuth__Clients__service__Kind=Service
+OAuth__Clients__service__Scopes__0=reports.read
+OAuth__Clients__operations__Kind=Admin
+OAuth__Clients__operations__RedirectUri=https://ops.example.test/callback
+OAuth__Clients__operations__LogoutUri=https://ops.example.test/signed-out
+```
+
+Supply `OAuth__Clients__service__Secret` and `OAuth__Clients__operations__Secret` independently through secure configuration. Use at least 32 random bytes encoded as Base64. Keep these values out of source control and browser code. For providers restricting environment variable names, use a configuration file for resource keys containing dots. Run the published application from its content root:
+
+```sh
+dotnet WebApi.dll --provision-clients
+```
+
+Provisioning uses the native managers and a database transaction. Rerunning it replaces the listed clients and revokes their existing grants and tokens. Omitted clients persist. Retire them explicitly through a controlled operator procedure. The running web process only needs the issuer, certificates, server settings and shared infrastructure configuration. Keep provisioning secrets separate. Client types are Public (PKCE), Web (confidential PKCE), Admin (confidential PKCE with administrative scopes, no refresh) and Service (client credentials). Only approved first-party clients use implicit consent. Third-party onboarding requires a consent policy and UI.
+
+### Sessions and integrations
+
+- Discovery is at `/.well-known/openid-configuration`. Resolve `jwks_uri` there. Use an OIDC library with exact callback URIs, state, nonce and S256 PKCE. Interactive clients use `/connect/authorize` and `POST /connect/token`. Prefer a BFF for sensitive web clients. Public clients have no secret. BrowserOrigins is an exact HTTPS allowlist for cross-origin protocol calls, without ambient credentials.
+- Users sign in at `/account/login`. Activation is mandatory. Antiforgery protects forms. The secure, HttpOnly, SameSite=Lax session cookie lasts up to eight hours. Five failures lock the account for 15 minutes by default. Enroll a TOTP authenticator under `/account/mfa` after password confirmation. Protect the setup screen and never copy its contents to telemetry. Enabling MFA invalidates existing sessions and grants.
+- `/connect/userinfo` returns the subject and email only with the relevant scope. No additional profile fields are currently stored. Client credentials require an explicitly provisioned resource scope. Independent APIs must validate signature, issuer, lifetime, token type, audience and scopes. Access tokens are signed readable JWTs. Never use an ID token for API authorization.
+- Defaults are two-minute codes, five-minute access and ID tokens and a seven-day absolute refresh lifetime. Refresh requires both client permission and `offline_access`. Exchanges check the user, security stamp and current client permissions. Serialize refresh operations in each client. Reusing a rotated token can invalidate the grant. Use `POST /connect/revocation` for individual revocation.
+- `/account/logout` and `/connect/endsession` require confirmation by POST. Session logout revokes authorizations linked to that cookie. Sign out everywhere rotates the security stamp and revokes subject grants and tokens. Local validation checks token and authorization entries. Independent offline validators may accept a previously issued access token until expiry. Require central validation before promising immediate revocation externally.
+- See `OAuth` in appsettings.json for lifetimes, lockout and per-minute limits. IP controls run before authentication. Administrative read and write limits also partition on the authenticated subject. Limits are local to each replica. The cleanup worker invokes native token and grant pruning every 12 hours with a 31-day age threshold.
+
+### Administrative access
+
+Activate an account through the normal email flow, verify the operator independently, enroll MFA and approve its immutable GUID. Run `dotnet WebApi.dll --bootstrap-root <verified-guid>` from a restricted console. There is no public bootstrap API or default password. The operation serializes with administrator changes, rejects a different first administrator, creates the two protected roles and writes an audit record. Reauthenticate after provisioning. Establish a second independently secured root for recovery.
+
+| Operation under /api/admin | Scope |
+| --- | --- |
+| GET users | identity.users.read |
+| GET users/{userId}, GET roles/{roleId}/users | identity.users.read and identity.roles.read |
+| GET roles, GET roles/{roleId} | identity.roles.read |
+| POST roles, PUT or DELETE roles/{roleId} | identity.roles.manage |
+| PUT or DELETE users/{userId}/roles/{roleId} | identity.memberships.manage |
+
+Use an Admin client, Bearer token for `identity-api`, MFA and current membership in Identity.Root or Identity.Admin. Writes require authentication within 15 minutes. Role writes take a JSON name. Supply the strong ETag from GET role as If-Match on rename or deletion (428 missing, 412 stale). Successful creation returns 201 and Location, other writes return 204. Existing administrative errors map to sanitized ProblemDetails.
+
+Protected roles have fixed GUIDs. Ordinary role CRUD cannot modify them. Only a different operational root may change protected memberships. Self-changes are forbidden and protected assignments require MFA. Administrative writes serialize under PostgreSQL transaction lock (600, 1), recheck actor authority and commit the mutation, membership revocations and audit together. This favors integrity over high write throughput. The audit stores action, actor, client, targets, time and correlation for committed operations. Restrict read/delete privileges. Request diagnostics cover failures separately.
+
+### Recovery and release gates
+
+Restore the database, key ring, certificates and settings as a consistent set with ingress closed. Reconcile grants and changes made after the backup, especially revocations and lost audit events. Revoke potentially resurrected grants, invalidate affected sessions, verify discovery, JWKS, MFA, role membership and readiness on every replica, then reopen traffic. Never downgrade the schema as a recovery shortcut. A compromised private key requires immediate incident response rather than normal overlap.
+
+Before public release, exercise coordinated restore and certificate rollover in the target environment. Establish break-glass and MFA recovery, independent audit retention and tamper protection, distributed abuse controls, operational secret rotation and least-privilege access. Validate TOTP replay tolerance, concurrent lockout behavior, cookie theft response, browser integrations, protocol conformance, load targets and end-to-end proxy and telemetry redaction. The existing compromised-password and specialist timing-channel reviews remain pending.
+
+### Phase 6 validation evidence
+
+The Release campaign passed 301 cases with no skips. The new PostgreSQL cases exercise the code and PKCE round trip, client credentials, lockout, MFA enrollment, refresh replay, explicit revocation, all ten administrative routes, version preconditions, root races and rollback on audit failure. Membership contention includes duplicate revocation and assignment against revocation or rename. Separate rename tests cover concurrent edits and deletion after validation.
+
+The subsequent focused review ran the six OAuth tests and the disabled-server test. They check S256-only discovery, rejection of plain PKCE, persisted absolute refresh expiry across rotation, rate limits before client authentication and per actor, and HTTP 404 with OAuth off. Administrative writes now recheck token expiry and MFA freshness after the advisory lock. A regression test advances the clock while the request waits and verifies that the stale write is denied but reading remains possible.
+
+A disposable populated upgrade preserved a pre-existing role. Two local Kestrel processes behind a TLS proxy shared PostgreSQL and signing material. A Node client verified a service access token with the advertised JWKS before and after replacing a replica. Sixteen sequential local client credential requests alternating between replicas had a median of 17 ms and maximum of 337 ms. This is a smoke measurement, not a load target. Synthetic credential, access token, IP, query and user agent markers were absent from captured application logs and OTLP trace and metric exports in that scenario. Interactive tests used HTTP clients with cookies and forms. Real browser, external client and production infrastructure validation remain necessary.
 
 ## Tests and CI
 
@@ -412,7 +487,7 @@ dotnet build IdentityApi.sln --configuration Release --no-restore
 dotnet test --solution IdentityApi.sln --configuration Release --no-build --filter-not-trait "Category=PostgreSql"
 ```
 
-The suite has 202 Docker-free cases and 89 PostgreSQL cases. Selected areas are listed below.
+The suite has 202 Docker-free cases and 100 PostgreSQL cases. Selected areas are listed below.
 
 | Project / area | Cases | Guarantees |
 | --- | --- | --- |
@@ -591,7 +666,7 @@ Delivery metrics work independently of HTTP traces. Local validation inspected O
 
 `/health/live` checks only process availability. `/health/ready` reuses ApplicationDbContext connectivity and returns native Healthy/Unhealthy text with 200/503. Neither endpoint checks business behavior or pending migrations. Development migrations run before the endpoints become available. No custom retry policy, health publisher, container-level API healthcheck or automatic restart mechanism is configured.
 
-The API has no authentication schemes or policies yet; UseAuthorization alone does not secure endpoints. Production still requires managed secrets, network restrictions, TLS, explicit migrations and appropriate logging access/retention.
+Authentication and administration require the Phase 6 configuration above. Production still requires managed secrets, network restrictions, TLS, explicit migrations and appropriate logging access/retention.
 
 ## Licenses
 

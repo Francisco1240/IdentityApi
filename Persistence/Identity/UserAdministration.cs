@@ -8,7 +8,7 @@ using static Persistence.Identity.AdministrationStore;
 
 namespace Persistence.Identity;
 
-internal sealed class UserAdministration(ApplicationDbContext db, UserManager<ApplicationUser> users, TimeProvider clock)
+internal sealed class UserAdministration(ApplicationDbContext db, AdministrationGuard guard, UserManager<ApplicationUser> users, TimeProvider clock)
     : IUserAdministration
 {
     private IQueryable<UserSummary> Summaries(IQueryable<ApplicationUser> source)
@@ -24,12 +24,12 @@ internal sealed class UserAdministration(ApplicationDbContext db, UserManager<Ap
     }
 
     public Task<Result<PagedResult<UserSummary>>> GetUsersAsync(int page, int pageSize, CancellationToken token) =>
-        ExecuteAsync(async () => Result.Success(await Summaries(users.Users).PageAsync(page, pageSize, token)),
+        ExecuteAsync(guard, "users", null, null, async () => Result.Success(await Summaries(users.Users).PageAsync(page, pageSize, token)),
             Result.Failure<PagedResult<UserSummary>>, token);
 
     public Task<Result<PagedResult<UserSummary>>> GetUsersByRoleAsync(Guid roleId, int page, int pageSize,
         CancellationToken token) =>
-        ExecuteAsync(async () =>
+        ExecuteAsync(guard, "members", null, roleId, async () =>
         {
             if (!await db.Roles.AnyAsync(r => r.Id == roleId, token))
                 return Result.Failure<PagedResult<UserSummary>>(AdministrationErrors.RoleMissing);
@@ -39,7 +39,7 @@ internal sealed class UserAdministration(ApplicationDbContext db, UserManager<Ap
         }, Result.Failure<PagedResult<UserSummary>>, token);
 
     public Task<Result<UserDetails>> GetUserByIdAsync(Guid userId, CancellationToken token) =>
-        ExecuteAsync(async () =>
+        ExecuteAsync(guard, "users", userId, null, async () =>
         {
             var user = await Summaries(users.Users.Where(u => u.Id == userId)).SingleOrDefaultAsync(token);
             if (user is null)
@@ -59,12 +59,12 @@ internal sealed class UserAdministration(ApplicationDbContext db, UserManager<Ap
         ChangeMembershipAsync(userId, roleId, assign: false, token);
 
     private Task<Result> ChangeMembershipAsync(Guid userId, Guid roleId, bool assign, CancellationToken token) =>
-        ExecuteAsync(async () =>
+        ExecuteAsync(guard, assign ? "assign" : "revoke", userId, roleId, async () =>
         {
             if (db.ChangeTracker.HasChanges())
                 return Result.Failure(Error.Conflict);
 
-            await using var transaction = await db.Database.BeginTransactionAsync(token);
+            await using var transaction = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(token) : null;
             // Identity resolves membership by name. Pin that mapping before locking the user.
             var role = await db.Roles.FromSql($"""SELECT * FROM "AspNetRoles" WHERE "Id" = {roleId} FOR SHARE""")
                 .AsNoTracking().SingleOrDefaultAsync(token);
@@ -98,7 +98,7 @@ internal sealed class UserAdministration(ApplicationDbContext db, UserManager<Ap
                 if (!result.Succeeded)
                     return Result.Failure(Failure(result));
 
-                await transaction.CommitAsync(token);
+                if (transaction is not null) await transaction.CommitAsync(token);
                 return Result.Success();
             }
             finally

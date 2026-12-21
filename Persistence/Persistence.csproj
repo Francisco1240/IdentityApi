@@ -7,6 +7,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="OpenIddict.EntityFrameworkCore" Version="7.10.1" />
+    <!-- Override the vulnerable transitive 10.0.2 (GHSA-jhxf-6qff-p2jg). -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
 

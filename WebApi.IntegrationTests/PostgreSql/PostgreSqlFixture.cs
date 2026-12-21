@@ -57,6 +57,11 @@ public sealed class PostgreSqlFixture : IAsyncLifetime
         await using var db = CreateContext();
         await db.Database.ExecuteSqlRawAsync("""
             DELETE FROM "ConfirmationEmailAttempts";
+            DELETE FROM "SecurityAuditEvents";
+            DELETE FROM "OpenIddictTokens";
+            DELETE FROM "OpenIddictAuthorizations";
+            DELETE FROM "OpenIddictScopes";
+            DELETE FROM "OpenIddictApplications";
             DELETE FROM "AspNetUsers";
             DELETE FROM "AspNetRoles";
             """, token);

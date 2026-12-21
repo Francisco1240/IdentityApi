@@ -94,7 +94,7 @@ public static class RateLimitingConfiguration
         return Results.Problem(statusCode: status, type: type, title: title, detail: detail).ExecuteAsync(http);
     }
 
-    private static async Task LimitBodyAsync(HttpContext http, RequestDelegate next)
+    internal static async Task LimitBodyAsync(HttpContext http, RequestDelegate next)
     {
         var request = http.Request;
         if (request.ContentLength <= MaxBodyBytes)

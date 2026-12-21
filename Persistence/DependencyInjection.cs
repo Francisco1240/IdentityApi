@@ -37,6 +37,11 @@ namespace Persistence
             });
 
             services.TryAddSingleton(TimeProvider.System);
+            services.AddOpenIddict().AddCore(options =>
+            {
+                options.UseEntityFrameworkCore().UseDbContext<ApplicationDbContext>().ReplaceDefaultEntities<Guid>();
+                options.DisableEntityCaching();
+            });
             services.AddOptions<ConfirmationEmailPolicyOptions>()
                 .Bind(configuration.GetSection("ConfirmationEmailPolicy"))
                 .Validate(o => o.IsValid(), "Invalid confirmation email policy limits, intervals or retention.")
@@ -73,8 +78,10 @@ namespace Persistence
 
             // Replace only password validation, retaining Identity's native password hasher.
             services.Replace(ServiceDescriptor.Scoped<IPasswordValidator<ApplicationUser>, PasswordLengthValidator>());
+            services.Replace(ServiceDescriptor.Scoped<IUserStore<ApplicationUser>, ProtectedAuthenticatorStore>());
             services.AddScoped<IUserRegistrationService, UserRegistrationService>();
             services.AddScoped<IUserAdministration, UserAdministration>();
+            services.AddScoped<AdministrationGuard>();
             services.AddScoped<IRoleAdministration, RoleAdministration>();
             services.AddScoped<IAccountActivationService, AccountActivationService>();
             services.AddScoped<IConfirmationEmailDelivery, ConfirmationEmailDelivery>();

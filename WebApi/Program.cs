@@ -15,16 +15,22 @@ using WebApi.ExceptionHandling;
 using WebApi.Forwarding;
 using WebApi.Observability;
 using WebApi.RateLimiting;
+using WebApi.Authentication;
 
 // A local bootstrap logger captures failures before DI is available without sharing static state.
 using var bootstrap = LoggingConfiguration.CreateBootstrapLogger();
 try
 {
-    var builder = WebApplication.CreateBuilder(args);
+    var operation = args.FirstOrDefault() is "--provision-clients" or "--bootstrap-root" ? args[0] : null;
+    var builder = WebApplication.CreateBuilder(operation == null ? args : []);
     builder.Services.AddApplicationLogging(builder.Configuration, builder.Environment);
     builder.Services.AddApplicationTelemetry(builder.Configuration, builder.Environment);
     builder.Services.AddApplication();
     builder.Services.AddPersistence(builder.Configuration);
+    var oauth = builder.Configuration.GetSection("OAuth");
+    var enabled = oauth.GetValue<bool>("Enabled");
+    if (enabled) builder.Services.AddIdentityServer(oauth, builder.Environment.IsDevelopment());
+    else builder.Services.Configure<MvcOptions>(o => o.Conventions.Add(new HideIdentityServer()));
     builder.Services.AddConfirmationEmail(builder.Configuration, builder.Environment);
     builder.Services.AddTrustedForwarding();
     builder.Services.AddUserRateLimiting();
@@ -66,6 +72,7 @@ try
     builder.Services.AddEndpointsApiExplorer();
     builder.Services.AddSwaggerGen(options =>
     {
+        if (enabled) options.DescribeIdentityServer();
         // Describe input constraints without adding MVC validators ahead of the command.
         static OpenApiSchema EmailSchema() => new()
         {
@@ -115,6 +122,18 @@ try
     });
 
     await using var app = builder.Build();
+    if (operation != null)
+    {
+        if (!enabled) return 1;
+        await using var scope = app.Services.CreateAsyncScope();
+        using var budget = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        if (operation == "--provision-clients")
+            await Provisioning.ClientsAsync(scope.ServiceProvider, oauth, budget.Token);
+        else if (args.Length == 2 && Guid.TryParse(args[1], out var id))
+            await Provisioning.RootAsync(scope.ServiceProvider, id, budget.Token);
+        else return 1;
+        return 0;
+    }
     app.UseTrustedForwarding();
 
     if (app.Environment.IsDevelopment())
@@ -131,7 +150,7 @@ try
     if (app.Environment.IsDevelopment())
     {
         app.UseSwagger();
-        app.UseSwaggerUI();
+        app.UseSwaggerUI(o => o.OAuthUsePkce());
     }
 
     // Only Development can opt out; all other environments retain HTTPS redirection.
@@ -142,7 +161,22 @@ try
     }
 
     app.UseRouting();
+    if (enabled) app.UseIdentityProtection();
     app.UseUserRequestLimits();
+    if (enabled)
+    {
+        app.UseAuthentication();
+        app.UseWhen(h => h.Request.Path.StartsWithSegments("/account") ||
+            h.Request.Path.StartsWithSegments("/connect/endsession"), branch =>
+            branch.Use(async (context, next) =>
+            {
+                var ticket = await Microsoft.AspNetCore.Authentication.AuthenticationHttpContextExtensions
+                    .AuthenticateAsync(context, Microsoft.AspNetCore.Identity.IdentityConstants.ApplicationScheme);
+                if (ticket.Principal != null) context.User = ticket.Principal;
+                await next();
+            }));
+        app.MapRazorPages();
+    }
     app.UseAuthorization();
     app.MapControllers();
     app.MapHealthChecks("/health/live", new HealthCheckOptions
@@ -164,7 +198,7 @@ catch (HostAbortedException)
 catch (Exception exception)
 {
     bootstrap.ForContext("SourceContext", "WebApi.Startup")
-        .Fatal(exception, "Application startup or execution failed");
+        .Fatal("Application startup or execution failed ({Type})", exception.GetType().Name);
     return 1;
 }
 // The host disposes its logger; the local bootstrap logger is flushed by its using scope.

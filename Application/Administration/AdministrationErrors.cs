@@ -4,6 +4,8 @@ namespace Application.Administration;
 
 public static class AdministrationErrors
 {
+    public static readonly Error Stale = new("Role.Stale", "The role has changed.", ErrorType.Conflict);
+    public static readonly Error PreconditionRequired = new("Role.PreconditionRequired", "Role version required.", ErrorType.Conflict);
     public static readonly Error InvalidId = new("Administration.InvalidId", "A non-empty identifier is required.", ErrorType.Validation);
     public static readonly Error InvalidPage = new("Administration.InvalidPage", "Invalid page or page size.", ErrorType.Validation);
     public static readonly Error InvalidName = new("Role.InvalidName", "Invalid role name.", ErrorType.Validation);

@@ -8,21 +8,21 @@ using static Persistence.Identity.AdministrationStore;
 
 namespace Persistence.Identity;
 
-internal sealed class RoleAdministration(ApplicationDbContext db, RoleManager<ApplicationRole> roles)
+internal sealed class RoleAdministration(ApplicationDbContext db, AdministrationGuard guard, RoleManager<ApplicationRole> roles)
     : IRoleAdministration
 {
     public Task<Result<PagedResult<RoleDto>>> GetRolesAsync(int page, int pageSize, CancellationToken token) =>
-        ExecuteAsync(async () => Result.Success(await roles.Roles.AsNoTracking()
+        ExecuteAsync(guard, "roles", null, null, async () => Result.Success(await roles.Roles.AsNoTracking()
             .OrderBy(r => r.NormalizedName).ThenBy(r => r.Id)
             .Select(r => new RoleDto(r.Id, r.Name!)).PageAsync(page, pageSize, token)),
             Result.Failure<PagedResult<RoleDto>>, token);
 
     public Task<Result<RoleDto>> GetRoleByIdAsync(Guid roleId, CancellationToken token) =>
-        ExecuteAsync(async () =>
+        ExecuteAsync(guard, "roles", null, roleId, async () =>
         {
             var role = await roles.Roles.AsNoTracking().Where(r => r.Id == roleId)
-                .Select(r => new RoleDto(r.Id, r.Name!)).SingleOrDefaultAsync(token);
-            return role is null ? Result.Failure<RoleDto>(AdministrationErrors.RoleMissing) : Result.Success(role);
+                .Select(r => new { r.Id, r.Name, r.ConcurrencyStamp }).SingleOrDefaultAsync(token);
+            return role is null ? Result.Failure<RoleDto>(AdministrationErrors.RoleMissing) : Result.Success(new RoleDto(role.Id, role.Name!) { ETag = guard.Version(role.ConcurrencyStamp) });
         }, Result.Failure<RoleDto>, token);
 
     private bool ValidNormalizedName(string name)
@@ -39,8 +39,9 @@ internal sealed class RoleAdministration(ApplicationDbContext db, RoleManager<Ap
     }
 
     public Task<Result<RoleDto>> CreateRoleAsync(string name, CancellationToken token) =>
-        ExecuteAsync(async () =>
+        ExecuteAsync(guard, "create", null, null, async () =>
         {
+            if (ProtectedRoles.Reserved(name)) return Result.Failure<RoleDto>(Error.Forbidden);
             if (!ValidNormalizedName(name))
                 return ValidationResult<RoleDto>.WithErrors([AdministrationErrors.InvalidName]);
             if (db.ChangeTracker.HasChanges())
@@ -59,8 +60,9 @@ internal sealed class RoleAdministration(ApplicationDbContext db, RoleManager<Ap
         }, Result.Failure<RoleDto>, token);
 
     public Task<Result> RenameRoleAsync(Guid roleId, string name, CancellationToken token) =>
-        ExecuteAsync(async () =>
+        ExecuteAsync(guard, "rename", null, roleId, async () =>
         {
+            if (ProtectedRoles.Reserved(name)) return Result.Failure(Error.Forbidden);
             if (!ValidNormalizedName(name))
                 return ValidationResult.WithErrors([AdministrationErrors.InvalidName]);
             if (db.ChangeTracker.HasChanges())
@@ -83,12 +85,12 @@ internal sealed class RoleAdministration(ApplicationDbContext db, RoleManager<Ap
         }, Result.Failure, token);
 
     public Task<Result> DeleteRoleAsync(Guid roleId, CancellationToken token) =>
-        ExecuteAsync(async () =>
+        ExecuteAsync(guard, "delete", null, roleId, async () =>
         {
             if (db.ChangeTracker.HasChanges())
                 return Result.Failure(Error.Conflict);
 
-            await using var transaction = await db.Database.BeginTransactionAsync(token);
+            await using var transaction = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(token) : null;
             var role = await LoadAsync(roleId, deleting: true, token);
             if (role is null)
                 return Result.Failure(AdministrationErrors.RoleMissing);
@@ -104,7 +106,7 @@ internal sealed class RoleAdministration(ApplicationDbContext db, RoleManager<Ap
                 var result = await roles.DeleteAsync(role);
                 if (!result.Succeeded)
                     return Result.Failure(Failure(result));
-                await transaction.CommitAsync(token);
+                if (transaction is not null) await transaction.CommitAsync(token);
                 return Result.Success();
             }
             finally
