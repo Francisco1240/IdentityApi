@@ -10,6 +10,13 @@ internal sealed class ConfirmationEmailJobConfiguration : IEntityTypeConfigurati
     {
         builder.ToTable("ConfirmationEmailJobs", table =>
         {
+            table.HasCheckConstraint("CK_ConfirmationEmailJobs_Purpose", """
+                "Purpose" BETWEEN 0 AND 10
+                AND (("Purpose" BETWEEN 1 AND 3) = ("CredentialVersion" IS NOT NULL))
+                AND ("CredentialVersion" IS NULL OR octet_length("CredentialVersion") = 32)
+                AND (("Purpose" >= 2) = ("RelatedRequestId" IS NOT NULL))
+                AND (("Purpose" >= 4) = ("ProtectedRecipient" IS NOT NULL))
+                """);
             table.HasCheckConstraint("CK_ConfirmationEmailJobs_Status", "\"Status\" IN (0, 1, 2, 3, 4)");
             table.HasCheckConstraint("CK_ConfirmationEmailJobs_AttemptCount", "\"AttemptCount\" >= 0");
             table.HasCheckConstraint("CK_ConfirmationEmailJobs_NextAttempt", "\"NextAttemptAtUtc\" >= \"CreatedAtUtc\"");
@@ -26,6 +33,8 @@ internal sealed class ConfirmationEmailJobConfiguration : IEntityTypeConfigurati
                 ('ConnectionFailed','AuthenticationFailed','TransientFailure','PermanentFailure','DeliveryUnknown'))
                 """);
         });
+        builder.Property(job => job.ExpiresAtUtc).HasColumnName("RegistrationExpiresAtUtc");
+        builder.Property(job => job.Purpose).HasDefaultValue(Application.Abstractions.Email.EmailPurpose.Activation);
         builder.Property(job => job.FailureCode).HasMaxLength(32);
         builder.Property(job => job.AttemptCount).HasDefaultValue((short)0);
         builder.HasIndex(job => new { job.LockedUntilUtc, job.Id }).HasFilter("\"Status\" = 1");
@@ -34,9 +43,11 @@ internal sealed class ConfirmationEmailJobConfiguration : IEntityTypeConfigurati
         builder.HasOne<ApplicationUser>().WithMany().HasForeignKey(job => job.UserId)
             .OnDelete(DeleteBehavior.Cascade);
 
-        builder.HasIndex(job => job.UserId).IsUnique()
+        builder.HasIndex(job => new { job.UserId, job.Purpose }).IsUnique()
             .HasDatabaseName("UX_ConfirmationEmailJobs_ActiveUser")
-            .HasFilter("\"Status\" IN (0, 1)");
+            .HasFilter("\"Status\" IN (0, 1) AND \"Purpose\" IN (0, 1)");
+        builder.HasIndex(job => new { job.RelatedRequestId, job.Purpose }).IsUnique()
+            .HasFilter("\"RelatedRequestId\" IS NOT NULL");
         builder.HasIndex(job => new { job.UserId, job.CreatedAtUtc });
         builder.HasIndex(job => new { job.NextAttemptAtUtc, job.CreatedAtUtc, job.Id })
             .HasDatabaseName("IX_ConfirmationEmailJobs_Pending").HasFilter("\"Status\" = 0");

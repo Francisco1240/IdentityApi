@@ -38,10 +38,28 @@ namespace Persistence
         {
             base.OnModelCreating(modelBuilder);
             modelBuilder.UseOpenIddict<Guid>();
+            modelBuilder.Entity<UserSession>(s =>
+            {
+                s.ToTable("UserSessions");
+                s.HasOne<ApplicationUser>().WithMany().HasForeignKey(e => e.UserId);
+                s.HasIndex(e => new { e.UserId, e.RevokedAtUtc });
+                s.HasIndex(e => e.ExpiresAtUtc);
+                s.Property(e => e.AuthenticationMethod).HasMaxLength(8);
+                s.Property(e => e.RevocationReason).HasMaxLength(64);
+            });
+            modelBuilder.Entity<PendingEmailChange>(p =>
+            {
+                p.ToTable("PendingEmailChanges");
+                p.HasOne<ApplicationUser>().WithMany().HasForeignKey(e => e.UserId);
+                p.HasIndex(e => e.UserId).IsUnique();
+                p.HasIndex(e => e.ExpiresAtUtc);
+            });
             modelBuilder.Entity<SecurityAuditEvent>(audit =>
             {
                 audit.ToTable("SecurityAuditEvents");
                 audit.HasIndex(e => e.OccurredAtUtc);
+                audit.HasIndex(e => new { e.OccurredAtUtc, e.Id }).HasFilter("\"PendingNotification\" IS NOT NULL");
+                audit.HasIndex(e => new { e.UserId, e.Action, e.OccurredAtUtc });
                 audit.Property(e => e.Action).HasMaxLength(64);
                 audit.Property(e => e.Client).HasMaxLength(128);
                 audit.Property(e => e.TraceId).HasMaxLength(32);

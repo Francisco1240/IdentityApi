@@ -3,29 +3,34 @@ using Application.Administration;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
-using OpenIddict.Abstractions;
 using Persistence;
 using Persistence.Identity;
-using static OpenIddict.Abstractions.OpenIddictConstants;
 
 namespace WebApi.Authentication;
 
 public sealed class SessionAccess(ApplicationDbContext db, UserManager<ApplicationUser> users,
-    IOpenIddictAuthorizationManager grants, IOpenIddictTokenManager tokens)
+    SessionRevocationService revocations)
 {
-    internal const string Session = "identity_session", Started = "identity_started", Stamp = "identity_stamp";
+    internal const string Recovery = "__Host-IdentityApi.Recovery";
+    internal const string Session = SessionRevocationService.SessionClaim, Started = "identity_started", Stamp = "identity_stamp";
 
     internal async Task<ApplicationUser?> CurrentAsync(ClaimsPrincipal principal)
     {
-        var user = await users.GetUserAsync(principal);
-        if (user is null || user.SecurityStamp != principal.FindFirstValue(users.Options.ClaimsIdentity.SecurityStampClaimType)
-            || !await EligibleAsync(user)) return null;
-        return user;
+        if (!Guid.TryParse(users.GetUserId(principal), out var id) ||
+            !Guid.TryParse(principal.FindFirstValue(Session), out var sid)) return null;
+        var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == id &&
+            db.Set<UserSession>().Any(s => s.Id == sid && s.UserId == id && s.RevokedAtUtc == null &&
+                s.ExpiresAtUtc > DateTimeOffset.UtcNow));
+        return user != null && AccountEligibility.CanSignIn(user) &&
+            user.SecurityStamp == principal.FindFirstValue(users.Options.ClaimsIdentity.SecurityStampClaimType) ? user : null;
     }
 
-    internal async Task<bool> EligibleAsync(ApplicationUser user) =>
-        user.EmailConfirmed && user.RegistrationExpiresAtUtc is null && !string.IsNullOrEmpty(user.PasswordHash)
-        && !await users.IsLockedOutAsync(user);
+    internal async Task<ApplicationUser?> LockCurrentAsync(ClaimsPrincipal principal, CancellationToken ct)
+    {
+        if (!Guid.TryParse(users.GetUserId(principal), out var id)) return null;
+        var user = await revocations.LockAsync(id, ct);
+        return await CurrentAsync(principal) is null ? null : user;
+    }
 
     internal async Task<bool> CanAdministerAsync(ApplicationUser user, ClaimsPrincipal principal,
         bool fresh, CancellationToken token) =>
@@ -36,43 +41,27 @@ public sealed class SessionAccess(ApplicationDbContext db, UserManager<Applicati
         await db.UserRoles.AnyAsync(r => r.UserId == user.Id &&
             (r.RoleId == ProtectedRoles.Root || r.RoleId == ProtectedRoles.Admin), token);
 
-    internal async Task EndAsync(HttpContext context, CancellationToken token)
+    internal Task EndAsync(HttpContext context, CancellationToken ct) => LogoutAsync(context, false, ct);
+    internal Task EndAllAsync(HttpContext context, CancellationToken ct) => LogoutAsync(context, true, ct);
+
+    private async Task LogoutAsync(HttpContext context, bool all, CancellationToken ct)
     {
-        var principal = (await context.AuthenticateAsync(IdentityConstants.ApplicationScheme)).Principal;
-        if (principal?.FindFirstValue(Session) is string session && users.GetUserId(principal) is string subject)
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (await LockCurrentAsync(context.User, ct) is { } user)
         {
-            await using var transaction = await db.Database.BeginTransactionAsync(token);
-            var active = new List<object>();
-            await foreach (var item in grants.FindAsync(subject, null, Statuses.Valid, null, null, token)) active.Add(item);
-            foreach (var grant in active)
-            {
-                var props = await grants.GetPropertiesAsync(grant, token);
-                if (!props.TryGetValue(Session, out var value) || value.GetString() != session) continue;
-                if (!await grants.TryRevokeAsync(grant, token)) throw new InvalidOperationException("Logout conflict.");
-                await tokens.RevokeByAuthorizationIdAsync((await grants.GetIdAsync(grant, token))!, token);
-            }
-            await transaction.CommitAsync(token);
+            if (all)
+                await revocations.LogoutAllAsync(user, ct);
+            else if (Guid.TryParse(context.User.FindFirstValue(Session), out var sid))
+                await revocations.RevokeAsync(user.Id, sid, ct);
+            await tx.CommitAsync(ct);
         }
-        await context.SignOutAsync(IdentityConstants.ApplicationScheme);
-        await context.SignOutAsync(IdentityConstants.TwoFactorUserIdScheme);
+        await ClearAsync(context);
     }
 
-    internal async Task EndAllAsync(HttpContext context, CancellationToken token, bool enableMfa = false)
+    internal static async Task ClearAsync(HttpContext context)
     {
-        if (await CurrentAsync(context.User) is { } user)
-        {
-            await using var transaction = await db.Database.BeginTransactionAsync(token);
-            var update = enableMfa ? await users.SetTwoFactorEnabledAsync(user, true)
-                : await users.UpdateSecurityStampAsync(user);
-            if (!update.Succeeded)
-                throw new InvalidOperationException("Session invalidation conflict.");
-            await grants.RevokeBySubjectAsync(user.Id.ToString(), token);
-            await tokens.RevokeBySubjectAsync(user.Id.ToString(), token);
-            db.Add(new SecurityAuditEvent { ActorId = user.Id, Action = enableMfa ? "mfa.enabled" : "logout.all", Client = "account" });
-            await db.SaveChangesAsync(token);
-            await transaction.CommitAsync(token);
-        }
         await context.SignOutAsync(IdentityConstants.ApplicationScheme);
         await context.SignOutAsync(IdentityConstants.TwoFactorUserIdScheme);
+        context.Response.Cookies.Delete(Recovery, new CookieOptions { Secure = true, Path = "/" });
     }
 }

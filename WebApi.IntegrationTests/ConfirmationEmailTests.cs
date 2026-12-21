@@ -104,6 +104,28 @@ public sealed class ConfirmationEmailTests
         AssertSafeLogs(Recipient, token, code);
     }
 
+    [Fact]
+    public async Task RecoveryMail_UsesConfiguredIssuer_AndKeepsPrivateCodeOutOfUrls()
+    {
+        using var server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        using var host = CreateHost(((IPEndPoint)server.LocalEndpoint).Port,
+            setting: "OAuth:Issuer", value: "https://issuer.example.test");
+        using var scope = host.Services.CreateScope();
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(15));
+        var receipt = ReceiveMessageAsync(server, true, guard.Token);
+        var code = WebEncoders.Base64UrlEncode(System.Security.Cryptography.RandomNumberGenerator.GetBytes(1200));
+        var sender = scope.ServiceProvider.GetRequiredService<IConfirmationEmailSender>();
+        Assert.Equal(Outcome.Accepted, await sender.SendAsync(Recipient, Guid.NewGuid(), code, guard.Token,
+            EmailPurpose.PasswordRecovery));
+        using var message = await receipt;
+        Assert.Contains("https://issuer.example.test/account/reset-password ", message.TextBody);
+        Assert.Contains(code, message.TextBody);
+        Assert.DoesNotContain("#", message.TextBody);
+        AssertSafeLogs(Recipient, code);
+    }
+
     // Drop the connection either before acknowledging DATA or after receiving QUIT.
     private static async Task<MimeMessage> ReceiveMessageAsync(TcpListener server, bool acknowledge, CancellationToken cancellation)
     {

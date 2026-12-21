@@ -1,5 +1,9 @@
+using Application.Abstractions.Email;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Persistence;
+using Persistence.Email;
+using Persistence.Identity;
 using Serilog.Formatting.Compact;
 using WebApi.BackgroundServices;
 using Outcome = Application.Abstractions.Email.ConfirmationEmailDeliveryOutcome;
@@ -10,6 +14,30 @@ namespace WebApi.IntegrationTests.PostgreSql;
 [Collection("PostgreSql"), Trait("Category", "PostgreSql")]
 public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture) : PostgreSqlTest(fixture)
 {
+    [Fact]
+    public async Task NotificationTransfer_PreservesUnmatchedObligationAndProcessesNextAccount()
+    {
+        using var scope = Api.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var db = services.GetRequiredService<ApplicationDbContext>();
+        var mail = services.GetRequiredService<SecurityMail>();
+        var deleted = await AdministrationTests.CreateActiveAsync(services, "removed@example.test");
+        mail.Notify(deleted, "removed@example.test", "logout.all", EmailPurpose.SessionsRevoked);
+        await db.SaveChangesAsync(Token);
+        await db.Users.Where(u => u.Id == deleted).ExecuteDeleteAsync(Token);
+        var active = await AdministrationTests.CreateActiveAsync(services, "active@example.test");
+        mail.Notify(active, "active@example.test", "password.changed", EmailPurpose.PasswordChanged);
+        await db.SaveChangesAsync(Token);
+        await mail.PromoteAsync(Token);
+        await mail.PromoteAsync(Token);
+        var processor = services.GetRequiredService<ConfirmationEmailJobProcessor>();
+        Assert.True(await processor.ProcessNextAsync(Lease, Token));
+        Assert.Equal(active, Assert.Single(Sender(scope).Messages).UserId);
+        var pending = await db.Set<SecurityAuditEvent>().AsNoTracking().SingleAsync(e => e.PendingNotification != null, Token);
+        Assert.Equal(deleted, pending.UserId);
+        Assert.NotNull(pending.ProtectedRecipient);
+    }
+
     [Fact]
     public async Task QueueGauges_CountActiveJobsButOnlyAgePendingJobs()
     {
@@ -60,7 +88,7 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture) :
                 try
                 {
                     while (!Api.Logs.Events.Skip(offset).Any(e =>
-                        e.MessageTemplate.Text.StartsWith("Activation job processing failed", StringComparison.Ordinal)))
+                        e.MessageTemplate.Text.StartsWith("Email job processing failed", StringComparison.Ordinal)))
                         await Task.Delay(25, budget.Token);
                     Assert.False(worker.ExecuteTask!.IsCompleted);
                 }

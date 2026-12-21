@@ -13,6 +13,13 @@ public sealed class RecipientKeyGenerator(ILookupNormalizer normalizer, IOptions
         var normalized = normalizer.NormalizeEmail(email.Trim());
         ArgumentException.ThrowIfNullOrWhiteSpace(normalized);
 
+        return Hash(normalized);
+    }
+
+    internal byte[] Version(string stamp) => Hash("IdentityApi.CredentialVersion.v1\0" + stamp);
+
+    private byte[] Hash(string normalized)
+    {
         var key = Convert.FromBase64String(options.Value.RecipientHashKey);
         try
         {

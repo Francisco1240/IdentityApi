@@ -101,7 +101,7 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
                     ? failure : Result.Failure<RegisterUserResponse>(RegistrationErrors.Failed);
 
             await context.Set<ConfirmationEmailJob>()
-                .Where(j => j.UserId == existing.Id &&
+                .Where(j => j.UserId == existing.Id && j.Purpose == EmailPurpose.Activation &&
                     (j.Status == ConfirmationEmailJobStatus.Pending || j.Status == ConfirmationEmailJobStatus.Processing))
                 .ExecuteUpdateAsync(update => update
                     .SetProperty(j => j.Status, ConfirmationEmailJobStatus.Cancelled)
@@ -133,7 +133,7 @@ internal sealed class UserRegistrationService(UserManager<ApplicationUser> users
         var job = new ConfirmationEmailJob
         {
             UserId = user.Id,
-            RegistrationExpiresAtUtc = user.RegistrationExpiresAtUtc!.Value,
+            ExpiresAtUtc = user.RegistrationExpiresAtUtc!.Value,
             CreatedAtUtc = now,
             NextAttemptAtUtc = next,
             Status = expiredBeforeSend ? ConfirmationEmailJobStatus.Cancelled : ConfirmationEmailJobStatus.Pending,

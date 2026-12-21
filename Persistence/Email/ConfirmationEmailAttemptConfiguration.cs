@@ -10,6 +10,7 @@ internal sealed class ConfirmationEmailAttemptConfiguration : IEntityTypeConfigu
         builder.ToTable("ConfirmationEmailAttempts", table =>
         {
             table.HasCheckConstraint("CK_ConfirmationEmailAttempts_RecipientKey", "octet_length(\"RecipientKey\") = 32");
+            table.HasCheckConstraint("CK_ConfirmationEmailAttempts_Purpose", "\"Purpose\" BETWEEN 0 AND 10");
             // Ineligible registrations never reach the transport.
             table.HasCheckConstraint("CK_ConfirmationEmailAttempts_Outcome", "\"Outcome\" IN (0, 1, 3, 4, 5, 6)");
             table.HasCheckConstraint("CK_ConfirmationEmailAttempts_Completion", """
@@ -17,6 +18,7 @@ internal sealed class ConfirmationEmailAttemptConfiguration : IEntityTypeConfigu
                 AND ("CompletedAtUtc" IS NULL OR "CompletedAtUtc" >= "StartedAtUtc")
                 """);
         });
+        builder.Property(a => a.Purpose).HasDefaultValue(Application.Abstractions.Email.EmailPurpose.Activation);
         builder.HasKey(attempt => attempt.Id);
         builder.Property(attempt => attempt.Id).ValueGeneratedNever();
         builder.Property(attempt => attempt.Outcome).HasConversion<short>();

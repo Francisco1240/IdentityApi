@@ -21,7 +21,7 @@ namespace WebApi.IntegrationTests.PostgreSql;
 public sealed partial class OAuthTests
 {
     // Simulate a separate authenticator. The server uses Identity's native provider.
-    private static string AuthenticatorCode(string key)
+    private static string AuthenticatorCode(string key, int offset = 0)
     {
         var bytes = new List<byte>();
         int bits = 0, buffer = 0;
@@ -32,7 +32,7 @@ public sealed partial class OAuthTests
             if (bits >= 8) bytes.Add((byte)(buffer >> (bits -= 8)));
         }
         Span<byte> counter = stackalloc byte[8];
-        BinaryPrimitives.WriteInt64BigEndian(counter, DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
+        BinaryPrimitives.WriteInt64BigEndian(counter, DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30 + offset);
         var mac = HMACSHA1.HashData(bytes.ToArray(), counter);
         var value = BinaryPrimitives.ReadUInt32BigEndian(mac.AsSpan(mac[^1] & 15)) & 0x7fffffff;
         return (value % 1000000).ToString("D6");

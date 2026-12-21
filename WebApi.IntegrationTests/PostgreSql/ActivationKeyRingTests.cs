@@ -12,7 +12,6 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Persistence;
 using Persistence.Email;
-using Serilog.Formatting.Compact;
 
 namespace WebApi.IntegrationTests.PostgreSql;
 
@@ -50,7 +49,7 @@ public sealed class ActivationKeyRingTests(PostgreSqlFixture fixture) : PostgreS
             {
                 var first = Replica(issuer);
                 original = await IssueAsync(first, email, "register");
-                CheckDiagnostics(issuer, email, original.Id.ToString(), original.Code, secret);
+                issuer.CheckDiagnostics(email, original.Id.ToString(), original.Code, secret);
                 var manager = first.Services.GetRequiredService<IKeyManager>();
                 var now = DateTimeOffset.UtcNow;
                 nextKey = manager.CreateNewKey(now, now.AddDays(90)).KeyId;
@@ -98,7 +97,7 @@ public sealed class ActivationKeyRingTests(PostgreSqlFixture fixture) : PostgreS
             Assert.True(activated.PasswordHash == final.PasswordHash);
 
             foreach (var host in new[] { restarted, missing, isolated, consumer })
-                CheckDiagnostics(host, email, original.Id.ToString(), original.Code, second.Code,
+                host.CheckDiagnostics(email, original.Id.ToString(), original.Code, second.Code,
                     Password, activated.PasswordHash, secret);
         }
         finally
@@ -135,24 +134,5 @@ public sealed class ActivationKeyRingTests(PostgreSqlFixture fixture) : PostgreS
         var body = await response.Content.ReadAsStringAsync(Token);
         Assert.True(error is null ? body.Length == 0 : body.Contains(error, StringComparison.Ordinal));
         Assert.False(body.Contains(link.Code) || body.Contains(password) || body.Contains(link.Id.ToString()));
-    }
-
-    private static void CheckDiagnostics(PostgreSqlApiFactory host, params string[] markers)
-    {
-        Assert.NotEmpty(host.Logs.Events);
-        Assert.NotEmpty(host.Traces.Activities);
-        using var output = new StringWriter();
-        var formatter = new CompactJsonFormatter();
-        foreach (var log in host.Logs.Events)
-            formatter.Format(log, output);
-        foreach (var span in host.Traces.Activities)
-        {
-            output.WriteLine($"{span.DisplayName} {span.StatusDescription} {string.Join(" ", span.TagObjects)}");
-            foreach (var evt in span.Events)
-                output.WriteLine($"{evt.Name} {string.Join(" ", evt.Tags)}");
-        }
-        var data = output.ToString();
-        foreach (var marker in markers)
-            Assert.False(data.Contains(marker, StringComparison.OrdinalIgnoreCase), "Sensitive activation diagnostics.");
     }
 }

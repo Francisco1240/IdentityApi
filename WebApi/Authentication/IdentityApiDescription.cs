@@ -18,18 +18,19 @@ internal static class IdentityApiDescription
                 {
                     AuthorizationUrl = new Uri("/connect/authorize", UriKind.Relative),
                     TokenUrl = new Uri("/connect/token", UriKind.Relative),
-                    Scopes = IdentityServer.Administrative.ToDictionary(s => s, s => s)
+                    Scopes = IdentityServer.Administrative.Concat(IdentityServer.Personal).ToDictionary(s => s, s => s)
                 }
             }
         });
-        options.OperationFilter<AdministrativeOperation>();
+        options.OperationFilter<IdentityOperation>();
     }
 
-    private sealed class AdministrativeOperation : IOperationFilter
+    private sealed class IdentityOperation : IOperationFilter
     {
         public void Apply(OpenApiOperation operation, OperationFilterContext context)
         {
-            if (context.MethodInfo.DeclaringType != typeof(AdministrationController)) return;
+            if (context.MethodInfo.DeclaringType != typeof(AdministrationController) &&
+                context.MethodInfo.DeclaringType != typeof(AccountController)) return;
             var scopes = context.MethodInfo.GetCustomAttributes(typeof(AuthorizeAttribute), false)
                 .Cast<AuthorizeAttribute>().Select(a => a.Policy!).ToList();
             operation.Security = [new OpenApiSecurityRequirement

@@ -6,6 +6,10 @@ namespace Persistence.Email;
 
 public sealed class ConfirmationEmailPolicyOptions
 {
+    public TimeSpan RecoveryCooldown { get; init; } = TimeSpan.FromMinutes(5);
+    public int RecoveryHourlyLimit { get; init; } = 3;
+    public int RecoveryDailyLimit { get; init; } = 5;
+    public int EmailChangeHourlyLimit { get; init; } = 3;
     public int MaxAttemptsPerJob { get; init; } = 3;
     public TimeSpan InitialRetryDelay { get; init; } = TimeSpan.FromMinutes(1);
     public TimeSpan MaxRetryDelay { get; init; } = TimeSpan.FromMinutes(15);
@@ -50,6 +54,8 @@ public sealed class ConfirmationEmailPolicyOptions
     private static readonly int MaxRetentionDays = DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
 
     internal bool IsValid() =>
+        RecoveryCooldown > TimeSpan.Zero && RecoveryCooldown.TotalHours < AttemptRetentionHours &&
+        RecoveryHourlyLimit > 0 && RecoveryDailyLimit >= RecoveryHourlyLimit && EmailChangeHourlyLimit > 0 &&
         MaxAttemptsPerJob is >= 1 and <= short.MaxValue &&
         JitterPercentage is >= 0 and <= 100 &&
         RecipientCooldown > TimeSpan.Zero && UnknownDeliveryCooldown >= RecipientCooldown &&

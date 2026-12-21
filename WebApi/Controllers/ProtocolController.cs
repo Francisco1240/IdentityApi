@@ -7,6 +7,8 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.WebUtilities;
 using OpenIddict.Abstractions;
 using OpenIddict.Server.AspNetCore;
+using Persistence;
+using Microsoft.EntityFrameworkCore;
 using Persistence.Identity;
 using WebApi.Authentication;
 using static OpenIddict.Abstractions.OpenIddictConstants;
@@ -15,7 +17,8 @@ namespace WebApi.Controllers;
 
 [ApiExplorerSettings(IgnoreApi = true)]
 public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpenIddictApplicationManager apps,
-    IOpenIddictAuthorizationManager grants, IOpenIddictScopeManager scopes, SessionAccess sessions) : Controller
+    IOpenIddictAuthorizationManager grants, IOpenIddictScopeManager scopes, SessionAccess sessions,
+    ApplicationDbContext db, SessionRevocationService revocations) : Controller
 {
     private const string Server = OpenIddictServerAspNetCoreDefaults.AuthenticationScheme;
     private OpenIddictRequest Protocol => HttpContext.GetOpenIddictServerRequest()!;
@@ -29,7 +32,8 @@ public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpen
     {
         var request = Protocol;
         var cookie = (await HttpContext.AuthenticateAsync(IdentityConstants.ApplicationScheme)).Principal;
-        var user = cookie is null ? null : await sessions.CurrentAsync(cookie);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var user = cookie is null ? null : await sessions.LockCurrentAsync(cookie, ct);
         var app = await apps.FindByClientIdAsync(request.ClientId!, ct);
         if (app is null || await apps.GetConsentTypeAsync(app, ct) != ConsentTypes.Implicit ||
             request.HasPromptValue(PromptValues.Consent))
@@ -82,7 +86,8 @@ public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpen
         if (request.IsClientCredentialsGrantType())
         {
             if (request.GetScopes().Length == 0 || request.GetScopes().Any(s =>
-                s is "openid" or "email" or "profile" or "offline_access" || IdentityServer.Administrative.Contains(s)))
+                s is "openid" or "email" or "profile" or "offline_access" ||
+                IdentityServer.Administrative.Contains(s) || IdentityServer.Personal.Contains(s)))
                 return Reject(Errors.InvalidScope);
             var service = new ClaimsPrincipal(NewIdentity("client:" + request.ClientId));
             service.SetScopes(request.GetScopes());
@@ -90,8 +95,11 @@ public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpen
         }
 
         var principal = (await HttpContext.AuthenticateAsync(Server)).Principal;
-        if (principal?.GetClaim(Claims.Subject) is not string id || await users.FindByIdAsync(id) is not { } user ||
-            !await sessions.EligibleAsync(user) || user.SecurityStamp is null ||
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (!Guid.TryParse(principal?.GetClaim(Claims.Subject), out var id) ||
+            await revocations.LockAsync(id, ct) is not { } user ||
+            !await revocations.ValidTokenAsync(id, principal!.GetAuthorizationId(), principal.GetTokenId(), ct) ||
+            !AccountEligibility.CanSignIn(user) || user.SecurityStamp is null ||
             user.SecurityStamp != principal.GetClaim(SessionAccess.Stamp))
             return Reject(Errors.InvalidGrant);
 
@@ -123,7 +131,8 @@ public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpen
             audiences.Add(resource);
         if (user is not null)
         {
-            if (principal.GetScopes().Any(IdentityServer.Administrative.Contains) || audiences.Count == 0)
+            if (principal.GetScopes().Any(IdentityServer.Administrative.Contains) ||
+                principal.GetScopes().Any(IdentityServer.Personal.Contains) || audiences.Count == 0)
                 audiences.Add(IdentityServer.Audience);
             principal.SetClaim(Claims.Email, principal.HasScope(Scopes.Email) ? user.Email : null);
             principal.SetClaim(Claims.EmailVerified, principal.HasScope(Scopes.Email) ? user.EmailConfirmed : (bool?)null);
@@ -138,7 +147,12 @@ public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpen
             Claims.Subject => [Destinations.AccessToken, Destinations.IdentityToken],
             _ => []
         });
-        return SignIn(principal, Server);
+        if (user is null) return SignIn(principal, Server);
+        // Execute the native handler now, while the account is still locked. Its response
+        // event commits the token entries before any code, redirect or token leaves the server.
+        HttpContext.Items[IdentityServer.Issuance] = db.Database.CurrentTransaction!;
+        await HttpContext.SignInAsync(Server, principal);
+        return new EmptyResult();
     }
 
     [HttpGet("~/connect/userinfo"), HttpPost("~/connect/userinfo")]
@@ -147,7 +161,7 @@ public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpen
         var principal = (await HttpContext.AuthenticateAsync(Server)).Principal;
         if (principal is null || !principal.HasScope(Scopes.OpenId) ||
             principal.GetClaim(Claims.Subject) is not string id || !Guid.TryParse(id, out _) ||
-            await users.FindByIdAsync(id) is not { } user || !await sessions.EligibleAsync(user))
+            await users.FindByIdAsync(id) is not { } user || !AccountEligibility.CanSignIn(user))
             return Challenge(Server);
         var data = new Dictionary<string, object?> { [Claims.Subject] = id };
         if (principal.HasScope(Scopes.Email))

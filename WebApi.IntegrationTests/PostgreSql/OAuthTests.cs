@@ -33,7 +33,7 @@ public sealed partial class OAuthTests(PostgreSqlFixture fixture) : PostgreSqlTe
     private readonly TestClock clock = new();
 
     private async Task WithServerAsync(Func<WebApplicationFactory<Program>, HttpClient, Task> test,
-        int readLimit = 120, int protocolLimit = 60)
+        int readLimit = 120, int protocolLimit = 60, int capacity = 5000)
     {
         var directory = Directory.CreateTempSubdirectory("identity-oauth-");
         try
@@ -56,9 +56,13 @@ public sealed partial class OAuthTests(PostgreSqlFixture fixture) : PostgreSqlTe
                 ["OAuth:Resources:reports.read"] = "reports-api", ["OAuth:Clients:service:Kind"] = "Service",
                 ["OAuth:Clients:service:Secret"] = secret, ["OAuth:Clients:service:Scopes:0"] = "reports.read",
                 ["OAuth:Clients:portal:Kind"] = "Public", ["OAuth:Clients:portal:Refresh"] = "true",
+                ["OAuth:Clients:portal:Scopes:0"] = "identity.account.read",
+                ["OAuth:Clients:portal:Scopes:1"] = "identity.sessions.read",
+                ["OAuth:Clients:portal:Scopes:2"] = "identity.sessions.manage",
                 ["OAuth:Clients:portal:RedirectUri"] = Callback, ["OAuth:Clients:portal:LogoutUri"] = Callback,
                 ["OAuth:Clients:admin:Kind"] = "Admin", ["OAuth:Clients:admin:Secret"] = secret,
                 ["OAuth:Clients:admin:RedirectUri"] = Callback, ["OAuth:Clients:admin:LogoutUri"] = Callback,
+                ["ConfirmationEmailPolicy:MaxActiveJobs"] = capacity.ToString(),
                 ["OAuth:Limits:Account"] = "50",
                 ["OAuth:Limits:Read"] = readLimit.ToString(),
                 ["OAuth:Limits:Protocol"] = protocolLimit.ToString()

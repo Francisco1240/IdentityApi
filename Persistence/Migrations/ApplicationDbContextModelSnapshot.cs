@@ -347,6 +347,11 @@ namespace Persistence.Migrations
                     b.Property<short?>("Outcome")
                         .HasColumnType("smallint");
 
+                    b.Property<short>("Purpose")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("smallint")
+                        .HasDefaultValue((short)0);
+
                     b.Property<byte[]>("RecipientKey")
                         .IsRequired()
                         .HasColumnType("bytea");
@@ -368,6 +373,8 @@ namespace Persistence.Migrations
 
                             t.HasCheckConstraint("CK_ConfirmationEmailAttempts_Outcome", "\"Outcome\" IN (0, 1, 3, 4, 5, 6)");
 
+                            t.HasCheckConstraint("CK_ConfirmationEmailAttempts_Purpose", "\"Purpose\" BETWEEN 0 AND 10");
+
                             t.HasCheckConstraint("CK_ConfirmationEmailAttempts_RecipientKey", "octet_length(\"RecipientKey\") = 32");
                         });
                 });
@@ -388,6 +395,13 @@ namespace Persistence.Migrations
                     b.Property<DateTimeOffset>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<byte[]>("CredentialVersion")
+                        .HasColumnType("bytea");
+
+                    b.Property<DateTimeOffset>("ExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("RegistrationExpiresAtUtc");
+
                     b.Property<string>("FailureCode")
                         .HasMaxLength(32)
                         .HasColumnType("character varying(32)");
@@ -401,8 +415,16 @@ namespace Persistence.Migrations
                     b.Property<DateTimeOffset>("NextAttemptAtUtc")
                         .HasColumnType("timestamp with time zone");
 
-                    b.Property<DateTimeOffset>("RegistrationExpiresAtUtc")
-                        .HasColumnType("timestamp with time zone");
+                    b.Property<string>("ProtectedRecipient")
+                        .HasColumnType("text");
+
+                    b.Property<short>("Purpose")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("smallint")
+                        .HasDefaultValue((short)0);
+
+                    b.Property<Guid?>("RelatedRequestId")
+                        .HasColumnType("uuid");
 
                     b.Property<short>("Status")
                         .HasColumnType("smallint");
@@ -415,15 +437,19 @@ namespace Persistence.Migrations
                     b.HasIndex("CompletedAtUtc")
                         .HasFilter("\"CompletedAtUtc\" IS NOT NULL");
 
-                    b.HasIndex("UserId")
-                        .IsUnique()
-                        .HasDatabaseName("UX_ConfirmationEmailJobs_ActiveUser")
-                        .HasFilter("\"Status\" IN (0, 1)");
-
                     b.HasIndex("LockedUntilUtc", "Id")
                         .HasFilter("\"Status\" = 1");
 
+                    b.HasIndex("RelatedRequestId", "Purpose")
+                        .IsUnique()
+                        .HasFilter("\"RelatedRequestId\" IS NOT NULL");
+
                     b.HasIndex("UserId", "CreatedAtUtc");
+
+                    b.HasIndex("UserId", "Purpose")
+                        .IsUnique()
+                        .HasDatabaseName("UX_ConfirmationEmailJobs_ActiveUser")
+                        .HasFilter("\"Status\" IN (0, 1) AND \"Purpose\" IN (0, 1)");
 
                     b.HasIndex("NextAttemptAtUtc", "CreatedAtUtc", "Id")
                         .HasDatabaseName("IX_ConfirmationEmailJobs_Pending")
@@ -440,6 +466,8 @@ namespace Persistence.Migrations
                             t.HasCheckConstraint("CK_ConfirmationEmailJobs_Failure", "\"FailureCode\" IS NULL OR (\"Status\" = 3 AND \"FailureCode\" IN\n('ConnectionFailed','AuthenticationFailed','TransientFailure','PermanentFailure','DeliveryUnknown'))");
 
                             t.HasCheckConstraint("CK_ConfirmationEmailJobs_NextAttempt", "\"NextAttemptAtUtc\" >= \"CreatedAtUtc\"");
+
+                            t.HasCheckConstraint("CK_ConfirmationEmailJobs_Purpose", "\"Purpose\" BETWEEN 0 AND 10\nAND ((\"Purpose\" BETWEEN 1 AND 3) = (\"CredentialVersion\" IS NOT NULL))\nAND (\"CredentialVersion\" IS NULL OR octet_length(\"CredentialVersion\") = 32)\nAND ((\"Purpose\" >= 2) = (\"RelatedRequestId\" IS NOT NULL))\nAND ((\"Purpose\" >= 4) = (\"ProtectedRecipient\" IS NOT NULL))");
 
                             t.HasCheckConstraint("CK_ConfirmationEmailJobs_Reservation", "(\"Status\" = 1 AND \"LockId\" IS NOT NULL AND \"LockedUntilUtc\" IS NOT NULL)\nOR (\"Status\" <> 1 AND \"LockId\" IS NULL AND \"LockedUntilUtc\" IS NULL)");
 
@@ -523,6 +551,9 @@ namespace Persistence.Migrations
                     b.Property<string>("SecurityStamp")
                         .HasColumnType("text");
 
+                    b.Property<DateTimeOffset?>("SuspendedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<bool>("TwoFactorEnabled")
                         .HasColumnType("boolean");
 
@@ -544,6 +575,48 @@ namespace Persistence.Migrations
                         .HasFilter("\"RegistrationExpiresAtUtc\" IS NOT NULL");
 
                     b.ToTable("AspNetUsers", (string)null);
+                });
+
+            modelBuilder.Entity("Persistence.Identity.PendingEmailChange", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<byte[]>("CredentialVersion")
+                        .IsRequired()
+                        .HasColumnType("bytea");
+
+                    b.Property<DateTimeOffset?>("CurrentEmailConfirmedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("ExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("NewEmailConfirmedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ProtectedEmail")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<bool>("RequiresCurrentEmailConfirmation")
+                        .HasColumnType("boolean");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAtUtc");
+
+                    b.HasIndex("UserId")
+                        .IsUnique();
+
+                    b.ToTable("PendingEmailChanges", (string)null);
                 });
 
             modelBuilder.Entity("Persistence.Identity.SecurityAuditEvent", b =>
@@ -568,6 +641,12 @@ namespace Persistence.Migrations
                     b.Property<DateTimeOffset>("OccurredAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<short?>("PendingNotification")
+                        .HasColumnType("smallint");
+
+                    b.Property<string>("ProtectedRecipient")
+                        .HasColumnType("text");
+
                     b.Property<Guid?>("RoleId")
                         .HasColumnType("uuid");
 
@@ -582,7 +661,48 @@ namespace Persistence.Migrations
 
                     b.HasIndex("OccurredAtUtc");
 
+                    b.HasIndex("OccurredAtUtc", "Id")
+                        .HasFilter("\"PendingNotification\" IS NOT NULL");
+
+                    b.HasIndex("UserId", "Action", "OccurredAtUtc");
+
                     b.ToTable("SecurityAuditEvents", (string)null);
+                });
+
+            modelBuilder.Entity("Persistence.Identity.UserSession", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("AuthenticatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("AuthenticationMethod")
+                        .IsRequired()
+                        .HasMaxLength(8)
+                        .HasColumnType("character varying(8)");
+
+                    b.Property<DateTimeOffset>("ExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("RevocationReason")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset?>("RevokedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAtUtc");
+
+                    b.HasIndex("UserId", "RevokedAtUtc");
+
+                    b.ToTable("UserSessions", (string)null);
                 });
 
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityRoleClaim<System.Guid>", b =>
@@ -661,6 +781,24 @@ namespace Persistence.Migrations
                 });
 
             modelBuilder.Entity("Persistence.Email.ConfirmationEmailJob", b =>
+                {
+                    b.HasOne("Persistence.Identity.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Persistence.Identity.PendingEmailChange", b =>
+                {
+                    b.HasOne("Persistence.Identity.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Persistence.Identity.UserSession", b =>
                 {
                     b.HasOne("Persistence.Identity.ApplicationUser", null)
                         .WithMany()

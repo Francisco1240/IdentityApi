@@ -11,17 +11,17 @@ namespace WebApi.Email;
 internal sealed class SmtpConfirmationEmailSender(
     IOptions<EmailOptions> emailOptions,
     IOptions<SmtpOptions> smtpOptions,
-    ILogger<SmtpConfirmationEmailSender> logger) : IConfirmationEmailSender
+    ILogger<SmtpConfirmationEmailSender> logger, IConfiguration config) : IConfirmationEmailSender
 {
     public async Task<Outcome> SendAsync(
         string recipient,
         Guid userId,
         string code,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, EmailPurpose purpose = EmailPurpose.Activation)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (userId == Guid.Empty || code is not { Length: > 0 and <= 4096 } ||
+        if (userId == Guid.Empty || (purpose < EmailPurpose.PasswordChanged && code is not { Length: > 0 and <= 4096 }) ||
             !code.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ||
             !EmailOptions.IsSingleMailbox(recipient))
         {
@@ -36,7 +36,7 @@ internal sealed class SmtpConfirmationEmailSender(
 
         try
         {
-            using var message = CreateMessage(recipient, userId, code);
+            using var message = CreateMessage(recipient, userId, code, purpose);
             using var client = new SmtpClient { Timeout = (int)smtp.Timeout.TotalMilliseconds };
             await client.ConnectAsync(smtp.Host, smtp.Port, smtp.Security, budget.Token);
 
@@ -90,31 +90,57 @@ internal sealed class SmtpConfirmationEmailSender(
         return category;
     }
 
-    private MimeMessage CreateMessage(string recipient, Guid userId, string code)
+    private MimeMessage CreateMessage(string recipient, Guid userId, string code, EmailPurpose purpose)
     {
         var email = emailOptions.Value;
-        var url = new UriBuilder(email.ConfirmationUrl)
+        var message = new MimeMessage();
+        if (purpose == EmailPurpose.Activation)
         {
-            Fragment = $"userId={userId:D}&code={Uri.EscapeDataString(code)}"
-        }.Uri.AbsoluteUri;
+            var url = new UriBuilder(email.ConfirmationUrl)
+            {
+                Fragment = $"userId={userId:D}&code={Uri.EscapeDataString(code)}"
+            }.Uri.AbsoluteUri;
 
-        const string intro = "Hemos recibido una solicitud para crear una cuenta en IdentityApi.";
-        const string notice = "El enlace dura hasta 24 horas y solo sirve antes de que venza el registro. Si no solicitaste esta cuenta, ignora este mensaje.";
-        var body = new BodyBuilder
+            const string intro = "Hemos recibido una solicitud para crear una cuenta en IdentityApi.";
+            const string notice = "El enlace dura hasta 24 horas y solo sirve antes de que venza el registro. Si no solicitaste esta cuenta, ignora este mensaje.";
+            var body = new BodyBuilder
+            {
+                TextBody = $"{intro}\n\nActiva tu cuenta y establece tu contraseña en {url}\n\n{notice}",
+                HtmlBody = $"""
+                    <p>{intro}</p>
+                    <p><a href="{HtmlEncoder.Default.Encode(url)}">Activar cuenta y establecer contraseña</a></p>
+                    <p>{notice}</p>
+                    """
+            };
+            message.Subject = "Activa tu cuenta de IdentityApi";
+            message.Body = body.ToMessageBody();
+        }
+        else
         {
-            TextBody = $"{intro}\n\nActiva tu cuenta y establece tu contraseña en {url}\n\n{notice}",
-            HtmlBody = $"""
-                <p>{intro}</p>
-                <p><a href="{HtmlEncoder.Default.Encode(url)}">Activar cuenta y establecer contraseña</a></p>
-                <p>{notice}</p>
-                """
-        };
-
-        var message = new MimeMessage
-        {
-            Subject = "Activa tu cuenta de IdentityApi",
-            Body = body.ToMessageBody()
-        };
+            var title = purpose switch
+            {
+                EmailPurpose.PasswordRecovery => "Restablecer contraseña",
+                EmailPurpose.ConfirmEmailChange => "Confirmar correo nuevo",
+                EmailPurpose.ApproveEmailChange => "Aprobar cambio de correo",
+                EmailPurpose.PasswordChanged => "Contraseña actualizada",
+                EmailPurpose.EmailChanged => "Correo actualizado",
+                EmailPurpose.MfaChanged => "Cambio de seguridad de autenticación",
+                EmailPurpose.AccountSuspended => "Cuenta suspendida",
+                EmailPurpose.AccountReactivated => "Cuenta reactivada",
+                EmailPurpose.SessionsRevoked => "Sesiones revocadas",
+                EmailPurpose.EmailChangeRequested => "Solicitud de cambio de correo",
+                _ => throw new InvalidOperationException("Unknown notification.")
+            };
+            message.Subject = "IdentityApi - " + title;
+            var text = title + ". Si no reconoces la operación, contacta con soporte.";
+            if (purpose < EmailPurpose.PasswordChanged)
+            {
+                var path = purpose == EmailPurpose.PasswordRecovery ? "reset-password" : "confirm-email-change";
+                var form = new Uri(new Uri(config["OAuth:Issuer"]!), "/account/" + path);
+                text += $"\n\nAbre {form} y pega este código privado (máximo 30 minutos). Nunca lo compartas.\n\n{code}";
+            }
+            message.Body = new TextPart("plain") { Text = text };
+        }
         message.From.Add(new MailboxAddress(email.FromName, email.FromAddress));
         message.To.Add(MailboxAddress.Parse(recipient));
         return message;

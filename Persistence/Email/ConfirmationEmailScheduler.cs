@@ -35,7 +35,7 @@ internal sealed class ConfirmationEmailScheduler(ApplicationDbContext db, UserMa
                 WHERE {restriction is null} AND "NormalizedEmail" = {normalized}
                   AND NOT "EmailConfirmed" AND "PasswordHash" IS NULL
                   AND "Email" IS NOT NULL AND "RegistrationExpiresAtUtc" > statement_timestamp()
-                ON CONFLICT ("UserId") WHERE "Status" IN (0, 1) DO NOTHING
+                ON CONFLICT ("UserId", "Purpose") WHERE "Status" IN (0, 1) AND "Purpose" IN (0, 1) DO NOTHING
                 """, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             ConfirmationEmailMetrics.RecordScheduling("resend", restriction switch

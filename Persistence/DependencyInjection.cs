@@ -48,6 +48,9 @@ namespace Persistence
                 .Validate(o => o.HasValidKey(), "Configure ConfirmationEmailPolicy:RecipientHashKey as Base64 with at least 32 bytes.")
                 .ValidateOnStart();
             services.AddScoped<RecipientKeyGenerator>();
+            services.AddScoped<SecurityMail>();
+            services.AddScoped<AccountCredentials>();
+            services.AddScoped<IAccountSessions, AccountSessions>();
             services.AddScoped<ConfirmationEmailAttemptLimiter>();
             services.AddScoped<IConfirmationEmailAdmission, ConfirmationEmailAdmission>();
             services.AddScoped<ConfirmationEmailCleanup>();
@@ -60,6 +63,8 @@ namespace Persistence
             services.AddDataProtection();
             services.AddIdentityCore<ApplicationUser>(options =>
                 {
+                    options.Tokens.PasswordResetTokenProvider = AccountTokenProvider.NameId;
+                    options.Tokens.ChangeEmailTokenProvider = AccountTokenProvider.NameId;
                     options.Password.RequiredLength = 15;
                     options.Password.RequiredUniqueChars = 0;
                     options.Password.RequireDigit = false;
@@ -74,7 +79,8 @@ namespace Persistence
                 })
                 .AddRoles<ApplicationRole>()
                 .AddEntityFrameworkStores<ApplicationDbContext>()
-                .AddDefaultTokenProviders();
+                .AddDefaultTokenProviders()
+                .AddTokenProvider<AccountTokenProvider>(AccountTokenProvider.NameId);
 
             // Replace only password validation, retaining Identity's native password hasher.
             services.Replace(ServiceDescriptor.Scoped<IPasswordValidator<ApplicationUser>, PasswordLengthValidator>());
@@ -82,6 +88,7 @@ namespace Persistence
             services.AddScoped<IUserRegistrationService, UserRegistrationService>();
             services.AddScoped<IUserAdministration, UserAdministration>();
             services.AddScoped<AdministrationGuard>();
+            services.AddScoped<SessionRevocationService>();
             services.AddScoped<IRoleAdministration, RoleAdministration>();
             services.AddScoped<IAccountActivationService, AccountActivationService>();
             services.AddScoped<IConfirmationEmailDelivery, ConfirmationEmailDelivery>();

@@ -153,7 +153,7 @@ public sealed class ConfirmationEmailJobProcessor(ApplicationDbContext db, IConf
         {
             var now = await db.Database.SqlQueryRaw<DateTimeOffset>("""SELECT clock_timestamp() AS "Value" """)
                 .SingleAsync(token);
-            if (delay.Value < job.RegistrationExpiresAtUtc - now)
+            if (delay.Value < job.ExpiresAtUtc - now)
             {
                 next = now + delay.Value;
                 status = Status.Pending;

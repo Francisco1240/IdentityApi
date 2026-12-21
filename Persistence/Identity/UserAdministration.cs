@@ -8,7 +8,8 @@ using static Persistence.Identity.AdministrationStore;
 
 namespace Persistence.Identity;
 
-internal sealed class UserAdministration(ApplicationDbContext db, AdministrationGuard guard, UserManager<ApplicationUser> users, TimeProvider clock)
+internal sealed class UserAdministration(ApplicationDbContext db, AdministrationGuard guard, UserManager<ApplicationUser> users,
+    TimeProvider clock, SessionRevocationService revocations)
     : IUserAdministration
 {
     private IQueryable<UserSummary> Summaries(IQueryable<ApplicationUser> source)
@@ -17,7 +18,8 @@ internal sealed class UserAdministration(ApplicationDbContext db, Administration
         return source.AsNoTracking().OrderBy(u => u.NormalizedEmail).ThenBy(u => u.Id)
             .Select(u => new UserSummary(u.Id, u.Email, u.EmailConfirmed,
                 u.EmailConfirmed && u.PasswordHash != null && u.PasswordHash != "" && u.RegistrationExpiresAtUtc == null
-                    ? RegistrationState.Active
+                    ? u.SuspendedAtUtc != null ? RegistrationState.Suspended :
+                        u.LockoutEnabled && u.LockoutEnd > now ? RegistrationState.Locked : RegistrationState.Active
                     : !u.EmailConfirmed && u.PasswordHash == null && u.RegistrationExpiresAtUtc != null
                         ? u.RegistrationExpiresAtUtc > now ? RegistrationState.Pending : RegistrationState.Expired
                         : RegistrationState.Inactive));
@@ -52,6 +54,40 @@ internal sealed class UserAdministration(ApplicationDbContext db, Administration
             return Result.Success(new UserDetails(user, roles));
         }, Result.Failure<UserDetails>, token);
 
+    public Task<Result> ManageAccountAsync(Guid userId, AccountOperation operation, CancellationToken token)
+    {
+        var action = operation switch
+        {
+            AccountOperation.Suspend => "suspend",
+            AccountOperation.Reactivate => "reactivate",
+            AccountOperation.Unlock => "unlock",
+            AccountOperation.RevokeSessions => "revoke.sessions",
+            _ => throw new ArgumentOutOfRangeException(nameof(operation))
+        };
+        return ExecuteAsync(guard, action, userId, null, async () =>
+        {
+            // The guard already locked and refreshed this row.
+            var user = await db.Users.FindAsync([userId], token);
+            if (user is null) return Result.Failure(AdministrationErrors.UserMissing);
+            if (!AccountEligibility.Activated(user)) return Result.Failure(AdministrationErrors.InactiveUser);
+            if (operation == AccountOperation.Unlock)
+            {
+                if (user.LockoutEnabled && !(await users.SetLockoutEndDateAsync(user, null)).Succeeded ||
+                    !(await users.ResetAccessFailedCountAsync(user)).Succeeded)
+                    return Result.Failure(Error.Conflict);
+                return Result.Success();
+            }
+            if (operation != AccountOperation.RevokeSessions)
+            {
+                var suspend = operation == AccountOperation.Suspend;
+                if (suspend == user.SuspendedAtUtc.HasValue) return Result.Success();
+                user.SuspendedAtUtc = suspend ? clock.GetUtcNow() : null;
+            }
+            await revocations.RevokeAllAsync(user, action, token);
+            return Result.Success();
+        }, Result.Failure, token);
+    }
+
     public Task<Result> AssignRoleAsync(Guid userId, Guid roleId, CancellationToken token) =>
         ChangeMembershipAsync(userId, roleId, assign: true, token);
 
@@ -83,8 +119,7 @@ internal sealed class UserAdministration(ApplicationDbContext db, Administration
 
             try
             {
-                if (assign && (!user.EmailConfirmed || string.IsNullOrEmpty(user.PasswordHash) ||
-                               user.RegistrationExpiresAtUtc is not null))
+                if (assign && !AccountEligibility.Active(user))
                     return Result.Failure(AdministrationErrors.InactiveUser);
 
                 var member = await db.UserRoles.AnyAsync(m => m.UserId == userId && m.RoleId == roleId, token);

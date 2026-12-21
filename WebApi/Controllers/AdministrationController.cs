@@ -66,6 +66,22 @@ public sealed class AdministrationController(ISender sender) : ApiController(sen
     public async Task<IActionResult> Revoke(Guid userId, Guid roleId, CancellationToken ct) =>
         Write(await Sender.Send(new RevokeRoleCommand(userId, roleId), ct));
 
+    [HttpPut("users/{userId:guid}/suspension"), Authorize(Suspend)]
+    public async Task<IActionResult> SuspendUser(Guid userId, CancellationToken ct) =>
+        Write(await Sender.Send(new ManageAccountCommand(userId, AccountOperation.Suspend), ct));
+
+    [HttpDelete("users/{userId:guid}/suspension"), Authorize(Suspend)]
+    public async Task<IActionResult> ReactivateUser(Guid userId, CancellationToken ct) =>
+        Write(await Sender.Send(new ManageAccountCommand(userId, AccountOperation.Reactivate), ct));
+
+    [HttpPost("users/{userId:guid}/unlock"), Authorize(Unlock)]
+    public async Task<IActionResult> UnlockUser(Guid userId, CancellationToken ct) =>
+        Write(await Sender.Send(new ManageAccountCommand(userId, AccountOperation.Unlock), ct));
+
+    [HttpDelete("users/{userId:guid}/sessions"), Authorize(RevokeSessions)]
+    public async Task<IActionResult> EndSessions(Guid userId, CancellationToken ct) =>
+        Write(await Sender.Send(new ManageAccountCommand(userId, AccountOperation.RevokeSessions), ct));
+
     private IActionResult Read<T>(Result<T> result) => result.IsSuccess ? Ok(result.Value) : Failure(result);
     private IActionResult Write(Result result) => result.IsSuccess ? NoContent() : Failure(result);
     private IActionResult Failure(Result result)

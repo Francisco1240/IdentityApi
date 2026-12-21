@@ -8,6 +8,8 @@ internal sealed class CurrentActor(IHttpContextAccessor accessor, TimeProvider c
 {
     private ClaimsPrincipal? Principal => accessor.HttpContext?.User;
     public Guid? UserId => Guid.TryParse(Principal?.GetClaim("sub"), out var id) ? id : null;
+    public string? GrantId => Principal?.GetAuthorizationId();
+    public string? TokenId => Principal?.GetTokenId();
     public string? ClientId => Principal?.GetClaim("client_id") ?? Principal?.GetPresenters().SingleOrDefault();
     public string? IfMatch => accessor.HttpContext?.Request.Headers.IfMatch.ToString();
 

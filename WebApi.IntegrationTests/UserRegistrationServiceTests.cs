@@ -225,7 +225,7 @@ public sealed class UserRegistrationServiceTests
             NextAttemptAtUtc = (DateTimeOffset?)job.Property("NextAttemptAtUtc").CurrentValue;
             MatchingJobStaged = job.State == EntityState.Added &&
                 Equals(job.Property("UserId").CurrentValue, user.Id) &&
-                Equals(job.Property("RegistrationExpiresAtUtc").CurrentValue, user.RegistrationExpiresAtUtc);
+                Equals(job.Property("ExpiresAtUtc").CurrentValue, user.RegistrationExpiresAtUtc);
             if (exception is not null)
             {
                 _context.Users.Add(user);

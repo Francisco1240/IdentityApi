@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using OpenTelemetry.Trace;
 using Serilog.Core;
+using Serilog.Formatting.Compact;
 
 namespace WebApi.IntegrationTests.PostgreSql;
 
@@ -14,6 +15,25 @@ internal sealed class PostgreSqlApiFactory(string connectionString, string? keys
 {
     public CaptureActivities Traces { get; } = new();
     public CaptureSink Logs { get; } = new();
+
+    internal void CheckDiagnostics(params string[] markers)
+    {
+        Assert.NotEmpty(Logs.Events);
+        Assert.NotEmpty(Traces.Activities);
+        using var output = new StringWriter();
+        var formatter = new CompactJsonFormatter();
+        foreach (var log in Logs.Events)
+            formatter.Format(log, output);
+        foreach (var span in Traces.Activities)
+        {
+            output.WriteLine($"{span.DisplayName} {span.StatusDescription} {string.Join(" ", span.TagObjects)}");
+            foreach (var evt in span.Events)
+                output.WriteLine($"{evt.Name} {string.Join(" ", evt.Tags)}");
+        }
+        var data = output.ToString();
+        foreach (var marker in markers)
+            Assert.False(data.Contains(marker, StringComparison.OrdinalIgnoreCase), "Sensitive diagnostics.");
+    }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {

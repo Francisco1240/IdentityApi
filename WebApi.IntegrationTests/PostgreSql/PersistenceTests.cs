@@ -67,9 +67,11 @@ public sealed class PersistenceTests(PostgreSqlFixture fixture) : PostgreSqlTest
         try
         {
             await migrator.MigrateAsync("20261218192645_AddConfirmationEmailJobReservations", token);
-            db.Users.Add(user);
-            await db.SaveChangesAsync(token);
+            // Seed the historical schema without asking the current model for newer columns.
             await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO "AspNetUsers"
+                    ("Id","Email","EmailConfirmed","PhoneNumberConfirmed","TwoFactorEnabled","LockoutEnabled","AccessFailedCount")
+                VALUES ({user.Id},{user.Email},false,false,false,true,0);
                 INSERT INTO "ConfirmationEmailJobs"
                     ("Id", "UserId", "CreatedAtUtc", "RegistrationExpiresAtUtc", "Status", "LockId", "LockedUntilUtc")
                 VALUES ({jobId}, {user.Id}, now() - interval '1 hour', now() + interval '1 day',

@@ -73,15 +73,16 @@ public sealed class IdentityCompositionTests
         using var scope = provider.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var job = db.Model.GetEntityTypes().Single(e => e.GetTableName() == "ConfirmationEmailJobs");
-        Assert.Equal(new[] { "AttemptCount", "CompletedAtUtc", "CreatedAtUtc", "FailureCode", "Id", "LockId",
-                "LockedUntilUtc", "NextAttemptAtUtc", "RegistrationExpiresAtUtc", "Status", "UserId" },
+        Assert.Equal(new[] { "AttemptCount", "CompletedAtUtc", "CreatedAtUtc", "CredentialVersion", "ExpiresAtUtc", "FailureCode", "Id", "LockId",
+                "LockedUntilUtc", "NextAttemptAtUtc", "ProtectedRecipient", "Purpose", "RelatedRequestId", "Status", "UserId" },
             job.GetProperties().Select(p => p.Name).Order(StringComparer.Ordinal));
         var fk = Assert.Single(job.GetForeignKeys());
         Assert.Equal(typeof(ApplicationUser), fk.PrincipalEntityType.ClrType);
         Assert.Equal(DeleteBehavior.Cascade, fk.DeleteBehavior);
-        var index = Assert.Single(job.GetIndexes(), i => i.IsUnique);
-        Assert.Equal("UserId", Assert.Single(index.Properties).Name);
-        Assert.Equal("\"Status\" IN (0, 1)", index.GetFilter());
+        var index = Assert.Single(job.GetIndexes(), i => i.GetDatabaseName() == "UX_ConfirmationEmailJobs_ActiveUser");
+        Assert.True(index.IsUnique);
+        Assert.Equal(["UserId", "Purpose"], index.Properties.Select(p => p.Name));
+        Assert.Equal("\"Status\" IN (0, 1) AND \"Purpose\" IN (0, 1)", index.GetFilter());
     }
 
     [Fact]
@@ -92,7 +93,7 @@ public sealed class IdentityCompositionTests
         var model = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Model;
         var attempts = model.GetEntityTypes().Single(e => e.GetTableName() == "ConfirmationEmailAttempts");
         Assert.Empty(attempts.GetForeignKeys());
-        Assert.Equal(new[] { "CompletedAtUtc", "Id", "JobId", "Outcome", "RecipientKey", "StartedAtUtc" },
+        Assert.Equal(new[] { "CompletedAtUtc", "Id", "JobId", "Outcome", "Purpose", "RecipientKey", "StartedAtUtc" },
             attempts.GetProperties().Select(p => p.Name).Order(StringComparer.Ordinal));
         Assert.Equal(new[] { "JobId,StartedAtUtc", "RecipientKey,StartedAtUtc", "StartedAtUtc" },
             attempts.GetIndexes().Select(i => string.Join(",", i.Properties.Select(p => p.Name))).Order(StringComparer.Ordinal));

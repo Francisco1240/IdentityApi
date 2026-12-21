@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Francisco1240/IdentityApi/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Francisco1240/IdentityApi/actions/workflows/ci.yml)
 
-IdentityApi derives from ApiBase v1.4.0. ASP.NET Core Identity manages users, activation, credentials and global roles. Phase 6 adds an opt-in OpenIddict server and protected administration. Keep the default deployment isolated until the production checks below are complete.
+IdentityApi derives from ApiBase v1.4.0. ASP.NET Core Identity manages users, activation, credentials and global roles. Phase 6 adds an opt-in OpenIddict server and protected administration. Phase 7 adds account lifecycle controls and security mail. Keep the default deployment isolated until the production checks below are complete.
 
 **Deployment of phases 4.5.3 and 4.5.4.** Deploy the outbox producer and consumer together after both schema migrations. Stop direct-send instances before starting workers. HTTP requests only schedule work.
 
@@ -144,7 +144,7 @@ Local verification also stopped all Kestrel processes after SMTP acceptance, the
 
 The scoped EF Identity store and UserRegistrationService share one ApplicationDbContext. On creation, the adapter stages a job with the new user ID before calling `UserManager.CreateAsync`. The store's single transactional SaveChanges inserts the user and dependent job in foreign-key order. Keep the store's automatic save and EF transaction behavior enabled. Rejecting the user detaches the staged job. Renewal uses an explicit transaction for the optimistic stamp/expiry update, cancellation of previous active jobs and insertion of the replacement. Rollback leaves the previous generation intact.
 
-`ConfirmationEmailJobs` stores Id, UserId, RegistrationExpiresAtUtc, CreatedAtUtc, AttemptCount, NextAttemptAtUtc, Status and optional CompletedAtUtc. Processing rows alone have a LockId and LockedUntilUtc. A failed job can carry a FailureCode from a closed list. It stores no email, credentials, stamps, tokens, links or message bodies. Status values are Pending (0), Processing (1), Sent (2), Failed (3) and Cancelled (4). Only terminal rows have a completion time. The partial unique index permits one active row (0 or 1) per user. Other indexes order pending work and user history. User deletion cascades to its jobs.
+`ConfirmationEmailJobs` stores Id, UserId, RegistrationExpiresAtUtc, CreatedAtUtc, AttemptCount, NextAttemptAtUtc, Status and optional CompletedAtUtc. Processing rows alone have a LockId and LockedUntilUtc. A failed job can carry a FailureCode from a closed list. Activation jobs contain no mailbox or credential data. Phase 7 adds a purpose, optional request reference, credential version digest and protected notice recipient. The existing RegistrationExpiresAtUtc column holds the job deadline. Status values are Pending (0), Processing (1), Sent (2), Failed (3) and Cancelled (4). Only terminal rows have a completion time. A partial unique index permits one active activation row (0 or 1) per user. Other indexes order pending work and user history. User deletion cascades to its jobs.
 
 ### Capacity and retention (phase 4.5.5.4)
 
@@ -166,7 +166,7 @@ Attempt retention must exceed both 24 hours and the unknown-delivery cooldown. T
 
 The `AddConfirmationEmailAttempts` migration initializes old and new jobs with zero counted attempts and the creation time as the next attempt time. Existing job states and leases remain intact. Stop old writers before upgrading because inserts must now supply the next attempt time.
 
-`ConfirmationEmailAttempts` retains only the reservation UUID, historical job UUID, pseudonymous 32-byte recipient key, timestamps and optional outcome. There are no cascading references to accounts or jobs. An unfinished attempt has neither completion time nor outcome. No historical sends are inferred. Rolling back drops the new history.
+`ConfirmationEmailAttempts` retains only the reservation UUID, historical job UUID, purpose, pseudonymous 32-byte recipient key, timestamps and optional outcome. There are no cascading references to accounts or jobs. An unfinished attempt has neither completion time nor outcome. No historical sends are inferred. Rolling back drops the new history.
 
 Set limits in `WebApi/appsettings.json` under `ConfirmationEmailPolicy` or use environment variables prefixed with `ConfirmationEmailPolicy__`. All instances must share the same policy and persistent `RecipientHashKey`. Use a separate Base64 secret containing at least 32 random bytes. Changing this secret breaks continuity with the retained history.
 
@@ -203,7 +203,7 @@ The expiry snapshot identifies the registration generation at PostgreSQL timesta
 
 Each `ConfirmationEmailWorker` runs a sequential loop. Every iteration creates a DI scope. `ConfirmationEmailJobProcessor` claims one due Pending or expired Processing row in a short PostgreSQL transaction using `FOR UPDATE SKIP LOCKED` and `UPDATE ... RETURNING`, ordered by NextAttemptAtUtc, creation time and ID. Each claim assigns a new random LockId and a database-clock deadline. Completion or release requires the same job ID, Processing status and unexpired LockId. A stale worker cannot overwrite another reservation. No database transaction spans SMTP.
 
-The scoped `IConfirmationEmailDelivery` checks ownership, the persisted address, matching unexpired registration generation, unconfirmed email and absence of a password before generating the native Identity token. It checks eligibility, address and security stamp again before handing the Base64Url code to MailKit. Ineligible work becomes Cancelled. Tokens and links exist only in memory during processing. Replicas must share the protected Data Protection key ring and application name.
+For activation, the scoped `IConfirmationEmailDelivery` checks ownership, the persisted address, matching unexpired registration generation, unconfirmed email and absence of a password before generating the native Identity token. It checks eligibility, address and security stamp again before handing the Base64Url code to MailKit. Ineligible work becomes Cancelled. Tokens and links exist only in memory during processing. Replicas must share the protected Data Protection key ring and application name.
 
 Worker settings are validated at startup.
 
@@ -258,7 +258,7 @@ The handler passes the trimmed address to `IConfirmationEmailScheduler`. The sch
 
 ## Confirmation email transport
 
-Application defines `IConfirmationEmailSender`. WebApi provides a scoped MailKit adapter that accepts one recipient, a user ID and an already encoded confirmation code. It creates text and HTML alternatives with the same link. The link uses the configured frontend URL and a fragment containing `userId` and `code`. The sender never derives the URL from request headers. The development URL `http://localhost:5173/activate` is a placeholder for a future frontend.
+Application defines `IConfirmationEmailSender`. For activation, WebApi provides a scoped MailKit adapter that accepts one recipient, a user ID and an already encoded confirmation code. It creates text and HTML alternatives with the same link. The link uses the configured frontend URL and a fragment containing `userId` and `code`. The sender never derives the URL from request headers. The development URL `http://localhost:5173/activate` is a placeholder for a future frontend.
 
 WebApi validates email, SMTP and worker options at startup without contacting SMTP. Configure the following keys through environment variables or the appropriate secret store. The production defaults deliberately leave the address, URL and SMTP host unset.
 
@@ -469,7 +469,7 @@ Protected roles have fixed GUIDs. Ordinary role CRUD cannot modify them. Only a 
 
 Restore the database, key ring, certificates and settings as a consistent set with ingress closed. Reconcile grants and changes made after the backup, especially revocations and lost audit events. Revoke potentially resurrected grants, invalidate affected sessions, verify discovery, JWKS, MFA, role membership and readiness on every replica, then reopen traffic. Never downgrade the schema as a recovery shortcut. A compromised private key requires immediate incident response rather than normal overlap.
 
-Before public release, exercise coordinated restore and certificate rollover in the target environment. Establish break-glass and MFA recovery, independent audit retention and tamper protection, distributed abuse controls, operational secret rotation and least-privilege access. Validate TOTP replay tolerance, concurrent lockout behavior, cookie theft response, browser integrations, protocol conformance, load targets and end-to-end proxy and telemetry redaction. The existing compromised-password and specialist timing-channel reviews remain pending.
+Before public release, exercise coordinated restore and certificate rollover in the target environment. Establish break-glass and operator-assisted MFA recovery, independent audit retention and tamper protection, distributed abuse controls, operational secret rotation and least-privilege access. Validate TOTP replay tolerance, concurrent lockout behavior, cookie theft response, browser integrations, protocol conformance, load targets and end-to-end proxy and telemetry redaction. The existing compromised-password and specialist timing-channel reviews remain pending.
 
 ### Phase 6 validation evidence
 
@@ -478,6 +478,58 @@ The Release campaign passed 301 cases with no skips. The new PostgreSQL cases ex
 The subsequent focused review ran the six OAuth tests and the disabled-server test. They check S256-only discovery, rejection of plain PKCE, persisted absolute refresh expiry across rotation, rate limits before client authentication and per actor, and HTTP 404 with OAuth off. Administrative writes now recheck token expiry and MFA freshness after the advisory lock. A regression test advances the clock while the request waits and verifies that the stale write is denied but reading remains possible.
 
 A disposable populated upgrade preserved a pre-existing role. Two local Kestrel processes behind a TLS proxy shared PostgreSQL and signing material. A Node client verified a service access token with the advertised JWKS before and after replacing a replica. Sixteen sequential local client credential requests alternating between replicas had a median of 17 ms and maximum of 337 ms. This is a smoke measurement, not a load target. Synthetic credential, access token, IP, query and user agent markers were absent from captured application logs and OTLP trace and metric exports in that scenario. Interactive tests used HTTP clients with cookies and forms. Real browser, external client and production infrastructure validation remain necessary.
+
+## Phase 7 — Account lifecycle
+
+### Cutover and recovery
+
+1. Stop old producers, consumers and OAuth replicas together. Back up the database, shared Data Protection ring, certificates, HMAC key and configuration. Review and apply `20261221150845_AccountLifecycle` once after the Phase 6 migration. Existing jobs and attempts default to activation. Existing user grants and valid user tokens are revoked because earlier cookies lack durable sessions. Expect interactive sign-in again. Machine credentials are preserved. Allow for the lifetime of JWTs already issued to independent validators.
+2. Deploy the same binary and settings everywhere. Keep ingress closed during migration and provisioning. Set the trusted issuer on workers as well. Provision clients with only the required scopes and verify readiness, authentication, recovery and delivery on each replica. With OAuth disabled, account forms, personal APIs and administrative routes are unavailable. Do not run an old worker against the new queue.
+3. Restore a consistent backup behind closed ingress with workers stopped. Reconcile suspensions, password and MFA changes, redeemed codes, session revocations, pending approvals, outstanding notifications and uncertain SMTP outcomes against independent records. Invalidate potentially restored credentials and grants before reopening. A database rollback can resurrect used recovery codes. Arrange verified operator recovery when the key ring or all factors have been lost. Never bypass MFA by email, edit encrypted values manually or treat a schema downgrade as a recovery procedure.
+
+### Personal access and administrative controls
+
+Provision personal scopes explicitly, for example `OAuth__Clients__portal__Scopes__0=identity.account.read`. These routes accept interactive bearer credentials for `identity-api`. The subject comes from the token. Service clients cannot request these scopes. Use the configured HTTPS origin or a trusted back end.
+
+| Method and route | Scope | Result |
+| --- | --- | --- |
+| GET /api/account | identity.account.read | Own ID, email, confirmation, MFA and password flags |
+| GET /api/account/sessions?page=1 | identity.sessions.read | Up to 50 sessions ordered by sign-in time and ID |
+| DELETE /api/account/sessions/{sessionId} | identity.sessions.manage | 204, scoped to the caller |
+| DELETE /api/account/sessions | identity.sessions.manage | 204, including the caller and offline grants |
+| PUT or DELETE /api/admin/users/{id}/suspension | identity.users.suspend | Suspend or reactivate |
+| POST /api/admin/users/{id}/unlock | identity.users.unlock | Clear temporary lockout and failure count |
+| DELETE /api/admin/users/{id}/sessions | identity.users.sessions.revoke | Invalidate all credentials for existing sessions |
+
+Every interactive login records a `UserSessions` row. Cookie validity requires a live row, current stamp and eligible account. The listed expiry is the cookie deadline. A session remains visible and revocable while a valid token and grant remain linked to it. Individual logout revokes that session's grants and tokens. The cleanup worker retains rows for 31 days beyond cookie expiry to cover the maximum offline lifetime. No raw cookies, bearer tokens or IPs are stored in this table.
+
+Administrative actions require the existing MFA and freshness policy, prohibit self-targeting and require a different operational root for privileged targets. Authority is rechecked after acquiring locks. Pending accounts cannot be unlocked into active accounts. Suspension persists until explicit reactivation. Unlocking preserves suspension and reactivation preserves temporary lockout. Reactivation never restores previous sessions. Maintain two independently secured roots because temporary lockout or key loss can still prevent operator access.
+
+### Forms and credentials
+
+Use HTTPS and antiforgery-protected POST forms under `/account`. Sensitive responses use no-store. The signed-in page links to security settings. Password and email changes and MFA management require the current password and the current authenticator code when enabled. The MFA setup proof lasts up to `OAuth__ReauthenticationMinutes` (default and maximum 5). Security changes rotate the stamp, invalidate pending credential work and revoke all sessions, grants and tokens atomically with the audit and notice obligation. Sign in again after changes.
+
+- `change-password` uses the activation password policy. `forgot-password` gives a uniform response even for suppressed or ineligible requests. `reset-password` requires the private email code, new password and TOTP if enabled. Temporary lockout must expire or be cleared first. Neither flow signs users in.
+- `change-email` stages a single encrypted destination in `PendingEmailChanges`. A new request supersedes the old one. `confirm-email-change` accepts a code bound to the request, purpose, account, stamp and deadline. Privileged accounts require distinct approvals from both mailboxes in either order. Others receive a notice at the previous address. The old identity remains authoritative until final confirmation. Email and username, including normalized values, change together under existing uniqueness constraints. Both addresses receive completion notices.
+- Password recovery and email confirmation codes are generated at delivery with a 30-minute maximum from scheduling. The message directs users to a fixed issuer URL and a separate private code for the POST body. Keep codes out of URLs, logs and support tickets. The activation provider and its lifetime are unchanged.
+- Enroll under `mfa`, then sign in and use `mfa/recovery-codes` to generate ten single-use backup codes. Save them offline immediately. Regeneration replaces the set. `mfa/replace` preserves the prior seed until a new TOTP is verified. `mfa/disable` is forbidden for privileged accounts. Replacement and disabling invalidate existing backup codes.
+- `mfa/recover` consumes a backup code with the current password. It revokes sessions and issues a separate Secure, HttpOnly, SameSite=Strict recovery cookie for at most ten minutes. This cookie can only finish replacement. Successful completion, global revocation or another stamp change invalidates the proof. An interrupted recovery consumes the code and leaves the old factor in place. Use another backup code or a verified operator process. Data Protection protects seeds, recovery codes, destinations and temporary proofs.
+
+### Shared mail and operational limits
+
+The existing worker and attempt ledger cover all purposes. Recovery uses a domain-separated HMAC of the credential version. Approval jobs also reference the request. Tokens, links and message bodies are never stored in the Outbox. Activation and reset each permit one active job per account. Security notices carry a protected snapshot of the intended mailbox so later address changes cannot redirect them.
+
+- `OAuth__Limits__Recovery` defaults to five forgot-password submissions per IP per 15 minutes per replica. Under `ConfirmationEmailPolicy`, `RecoveryCooldown` defaults to five minutes, `RecoveryHourlyLimit` to 3, `RecoveryDailyLimit` to 5 and `EmailChangeHourlyLimit` to 3 requests per account. Recovery attempts also consume the existing shared recipient and global budgets. Retain request audit rows throughout the quota window.
+- Defensive operations remain available when the queue is full. The audit event stores a pending obligation with an encrypted recipient. The worker transfers it to a seven-day job and clears the pending fields in one transaction. A pending notice for an existing account reserves the last slot ahead of ordinary admission. If a restore or manual deletion leaves an obligation without its account, the worker skips it and retains it for operator reconciliation. Investigate before any manual delivery. Watch the count and oldest age of `SecurityAuditEvents` with non-null `PendingNotification`, failed transfers and terminal delivery failures. Exclude pending rows from archival. Queue capacity limits active jobs only. A prolonged outage can accumulate obligations.
+- Account locks serialize lifecycle changes with grant and token issuance. OpenIddict response events commit before the protocol reply. A lost reply can still leave a committed change. Reconcile state before retrying. SMTP already authorized can finish after cancellation. Obsolete codes are rejected and uncertain deliveries retain the existing no-automatic-retry policy. No guarantee of inbox delivery or exactly-once SMTP.
+
+### Validation scope and remaining gates
+
+After acquiring account locks, session writes, administrative writes and token exchanges check the persisted token, expiration and associated authorization. Revocation of an individual token during a lock wait prevents the waiting operation. An incorrect authenticator code allows another verification attempt without displaying the setup secret again.
+
+The final Release campaign passed all 319 cases (302 existing and 17 new) in one run with no skips. The build reported zero warnings or errors. EF Core found no pending model changes. The NuGet vulnerability check covered direct and transitive packages in all seven projects and reported no known vulnerabilities at review time.
+
+The local suite exercises protected HTTP forms, independent devices, offline revocation, MFA replacement and recovery, competing resets, dual approvals, suspension versus refresh, notification saturation, audit rollback, log and trace markers, controlled SMTP and an upgrade from populated Phase 6 data in a temporary schema. Repeat browser, proxy, exported telemetry, failover and coordinated restore checks on the deployment platform. Verify operator recovery, audit retention, backlog alerting, distributed abuse controls, TOTP replay tolerance and compromised-password screening. Extend the pending specialist timing assessment to recovery and email changes before public exposure or commercialization. Uniform HTTP responses do not prove timing resistance.
 
 ## Tests and CI
 

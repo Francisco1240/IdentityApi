@@ -1,4 +1,7 @@
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Identity;
+using Persistence;
+using WebApi.Authentication;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Persistence.Identity;
@@ -6,20 +9,31 @@ using Persistence.Identity;
 namespace WebApi.Pages.Account;
 
 public sealed class LoginModel(SignInManager<ApplicationUser> signIn, UserManager<ApplicationUser> users,
-    IPasswordHasher<ApplicationUser> hasher) : PageModel
+    AccountCredentials credentials, ApplicationDbContext db, SessionRevocationService sessions) : PageModel
 {
-    private static readonly ApplicationUser Dummy = new();
-    private static readonly string DummyHash = new PasswordHasher<ApplicationUser>()
-        .HashPassword(Dummy, Guid.NewGuid().ToString());
     public bool Failed { get; private set; }
     public bool SecondFactor { get; private set; }
 
     public async Task<IActionResult> OnPostAsync([FromForm] string? email, [FromForm] string? password,
         [FromForm] string? code, [FromQuery] string? returnUrl)
     {
+        var ct = HttpContext.RequestAborted;
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var response = await AuthenticateAsync(email, password, code, returnUrl, ct);
+        await tx.CommitAsync(ct);
+        return response;
+    }
+
+    private async Task<IActionResult> AuthenticateAsync(string? email, string? password, string? code,
+        string? returnUrl, CancellationToken ct)
+    {
         if (code is not null)
         {
-            if (code.Length == 6 && (await signIn.TwoFactorAuthenticatorSignInAsync(code, false, false)).Succeeded)
+            var pending = (await HttpContext.AuthenticateAsync(IdentityConstants.TwoFactorUserIdScheme)).Principal;
+            if (code.Length == 6 && Guid.TryParse(pending?.Identity?.Name, out var id) &&
+                await sessions.LockAsync(id, ct) is { TwoFactorEnabled: true } account &&
+                AccountEligibility.CanSignIn(account) && account.SecurityStamp == pending!.FindFirst(SessionAccess.Stamp)?.Value &&
+                (await signIn.TwoFactorAuthenticatorSignInAsync(code, false, false)).Succeeded)
                 return Continue(returnUrl);
             SecondFactor = true;
         }
@@ -27,11 +41,11 @@ public sealed class LoginModel(SignInManager<ApplicationUser> signIn, UserManage
         {
             var user = email is { Length: > 0 and <= 256 } && !email.Any(char.IsControl)
                 ? await users.FindByEmailAsync(email.Trim()) : null;
-            if (user is null || !user.EmailConfirmed || user.RegistrationExpiresAtUtc != null ||
-                string.IsNullOrEmpty(user.PasswordHash) || await users.IsLockedOutAsync(user) ||
+            if (user != null) user = await sessions.LockAsync(user.Id, ct);
+            if (user is null || !AccountEligibility.CanSignIn(user) || user.NormalizedEmail != users.NormalizeEmail(email!.Trim()) ||
                 password is not { Length: > 0 and <= 256 })
             {
-                hasher.VerifyHashedPassword(Dummy, DummyHash, password ?? "");
+                credentials.RejectPassword(password);
             }
             else
             {
@@ -49,5 +63,5 @@ public sealed class LoginModel(SignInManager<ApplicationUser> signIn, UserManage
     }
 
     private IActionResult Continue(string? url) =>
-        Url.IsLocalUrl(url) ? LocalRedirect(url!) : RedirectToPage("/Account/Mfa");
+        Url.IsLocalUrl(url) ? LocalRedirect(url!) : LocalRedirect("/account");
 }

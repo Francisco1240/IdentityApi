@@ -42,8 +42,10 @@ public static class LoggingConfiguration
         public void Enrich(LogEvent logEvent, ILogEventPropertyFactory propertyFactory)
         {
             if (logEvent.Properties.GetValueOrDefault("RequestPath") is ScalarValue { Value: string path } &&
-                path.StartsWith("/api/admin/", StringComparison.OrdinalIgnoreCase))
-                logEvent.AddOrUpdateProperty(propertyFactory.CreateProperty("RequestPath", "/api/admin/[redacted]"));
+                (path.StartsWith("/api/admin/", StringComparison.OrdinalIgnoreCase) ||
+                 path.StartsWith("/api/account/sessions/", StringComparison.OrdinalIgnoreCase)))
+                logEvent.AddOrUpdateProperty(propertyFactory.CreateProperty("RequestPath",
+                    path.StartsWith("/api/admin/", StringComparison.OrdinalIgnoreCase) ? "/api/admin/[redacted]" : "/api/account/sessions/[redacted]"));
             if (logEvent.Properties.ContainsKey("address") &&
                 logEvent.Properties.GetValueOrDefault("SourceContext") is ScalarValue { Value: "Microsoft.Hosting.Lifetime" })
                 logEvent.AddOrUpdateProperty(propertyFactory.CreateProperty("address", "[redacted]"));

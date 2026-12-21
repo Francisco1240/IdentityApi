@@ -63,6 +63,11 @@ public static class Provisioning
             }
             foreach (var scope in entry.GetSection("Scopes").Get<string[]>() ?? [])
             {
+                if (!machine && IdentityServer.Personal.Contains(scope))
+                {
+                    app.Permissions.Add(Permissions.Prefixes.Scope + scope);
+                    continue;
+                }
                 if (admin || scope.StartsWith("identity.", StringComparison.OrdinalIgnoreCase) || config["Resources:" + scope] is null)
                     throw new InvalidOperationException("Unregistered scope.");
                 app.Permissions.Add(Permissions.Prefixes.Scope + scope);
@@ -92,8 +97,7 @@ public static class Provisioning
         await db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(600, 1)", ct);
         var user = await db.Users.FromSql($"""SELECT * FROM "AspNetUsers" WHERE "Id" = {id} FOR UPDATE""")
             .SingleAsync(ct);
-        if (!user.EmailConfirmed || user.RegistrationExpiresAtUtc != null || string.IsNullOrEmpty(user.PasswordHash) ||
-            !user.TwoFactorEnabled || await users.IsLockedOutAsync(user) ||
+        if (!AccountEligibility.CanSignIn(user) || !user.TwoFactorEnabled ||
             string.IsNullOrEmpty(await users.GetAuthenticatorKeyAsync(user)))
             throw new InvalidOperationException("An active MFA account is required.");
         if (await db.UserRoles.AnyAsync(m => m.RoleId == ProtectedRoles.Root, ct))
@@ -107,8 +111,7 @@ public static class Provisioning
         if (!(await users.AddToRoleAsync(user, "Identity.Root")).Succeeded ||
             !(await users.UpdateSecurityStampAsync(user)).Succeeded)
             throw new InvalidOperationException("Provisioning conflict.");
-        await services.GetRequiredService<IOpenIddictAuthorizationManager>().RevokeBySubjectAsync(id.ToString(), ct);
-        await services.GetRequiredService<IOpenIddictTokenManager>().RevokeBySubjectAsync(id.ToString(), ct);
+        await services.GetRequiredService<SessionRevocationService>().RevokeAllAsync(user, "bootstrap", ct, rotate: false);
         db.Add(new SecurityAuditEvent { Action = "bootstrap", Client = "operator", UserId = id, RoleId = ProtectedRoles.Root });
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);

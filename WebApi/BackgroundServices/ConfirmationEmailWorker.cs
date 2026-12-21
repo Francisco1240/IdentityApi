@@ -17,6 +17,15 @@ public sealed class ConfirmationEmailWorker(IServiceScopeFactory scopes, TimePro
             try
             {
                 await using var scope = scopes.CreateAsyncScope();
+                using (var budget = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
+                {
+                    budget.CancelAfter(TimeSpan.FromSeconds(5));
+                    try { await scope.ServiceProvider.GetRequiredService<SecurityMail>().PromoteAsync(budget.Token); }
+                    catch (Exception) when (!stoppingToken.IsCancellationRequested)
+                    {
+                        logger.LogError("Security notification transfer failed. Pending obligations remain durable.");
+                    }
+                }
                 var processor = scope.ServiceProvider.GetRequiredService<ConfirmationEmailJobProcessor>();
                 var processed = await processor.ProcessNextAsync(settings.LeaseDuration, stoppingToken);
                 if (!stoppingToken.IsCancellationRequested &&
@@ -31,7 +40,7 @@ public sealed class ConfirmationEmailWorker(IServiceScopeFactory scopes, TimePro
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
             catch (Exception)
             {
-                logger.LogError("Activation job processing failed. Unfinished reservations expire automatically.");
+                logger.LogError("Email job processing failed. Unfinished reservations expire automatically.");
                 delay = settings.ErrorDelay;
             }
 

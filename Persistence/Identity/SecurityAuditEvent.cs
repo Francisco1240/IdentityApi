@@ -11,5 +11,7 @@ public sealed class SecurityAuditEvent
     public required string Client { get; init; }
     public Guid? UserId { get; init; }
     public Guid? RoleId { get; init; }
+    public Application.Abstractions.Email.EmailPurpose? PendingNotification { get; set; }
+    public string? ProtectedRecipient { get; set; }
     public string? TraceId { get; init; } = Activity.Current?.TraceId.ToString();
 }

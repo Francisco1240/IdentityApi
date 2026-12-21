@@ -23,6 +23,7 @@ public sealed class AdministrationValidationTests
         var token = TestContext.Current.CancellationToken;
         using var client = factory.CreateClient();
         foreach (var path in new[] { "/api/admin/roles", "/account/login", "/connect/authorize",
+                     "/api/account", "/api/account/sessions", "/account/mfa/recover", "/account/forgot-password",
                      "/.well-known/openid-configuration" })
         {
             using var response = await client.GetAsync(path, token);

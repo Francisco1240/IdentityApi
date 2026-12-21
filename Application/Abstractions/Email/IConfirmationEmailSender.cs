@@ -6,5 +6,5 @@ public interface IConfirmationEmailSender
         string recipient,
         Guid userId,
         string code,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken, EmailPurpose purpose = EmailPurpose.Activation);
 }

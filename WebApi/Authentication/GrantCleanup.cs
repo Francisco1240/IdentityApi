@@ -1,3 +1,4 @@
+using Persistence.Identity;
 using OpenIddict.Abstractions;
 
 namespace WebApi.Authentication;
@@ -13,6 +14,7 @@ internal sealed class GrantCleanup(IServiceScopeFactory factory, ILogger<GrantCl
             {
                 await using var scope = factory.CreateAsyncScope();
                 var cutoff = DateTimeOffset.UtcNow.AddDays(-31);
+                await scope.ServiceProvider.GetRequiredService<SessionRevocationService>().PruneAsync(cutoff, stoppingToken);
                 var tokens = await scope.ServiceProvider.GetRequiredService<IOpenIddictTokenManager>()
                     .PruneAsync(cutoff, stoppingToken);
                 var grants = await scope.ServiceProvider.GetRequiredService<IOpenIddictAuthorizationManager>()
