@@ -16,6 +16,7 @@
     <PackageReference Include="Microsoft.Testing.Platform.MSBuild" Version="2.5.3" />
     <PackageReference Include="Microsoft.Testing.Extensions.Telemetry" Version="2.5.3" />
     <PackageReference Include="Microsoft.Testing.Extensions.TrxReport.Abstractions" Version="2.5.3" />
+    <None Include="../Persistence/Scripts/ReviewRestoredSecurity.sql" Link="ReviewRestoredSecurity.sql" CopyToOutputDirectory="PreserveNewest" />
     <Using Include="Xunit" />
     <ProjectReference Include="../WebApi/WebApi.csproj" />
   </ItemGroup>

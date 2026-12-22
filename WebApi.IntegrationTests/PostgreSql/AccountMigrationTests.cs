@@ -12,6 +12,41 @@ namespace WebApi.IntegrationTests.PostgreSql;
 public sealed class AccountMigrationTests(PostgreSqlFixture fixture) : PostgreSqlTest(fixture)
 {
     [Fact]
+    public async Task Audit_HistoryAndUntransferredObligationsAreImmutable()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var scope = Api.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        db.Add(new Persistence.Identity.SecurityAuditEvent
+        {
+            Action = "test", Client = "test", UserId = Guid.NewGuid(),
+            PendingNotification = Application.Abstractions.Email.EmailPurpose.PasswordChanged, ProtectedRecipient = "synthetic"
+        });
+        await db.SaveChangesAsync(ct);
+        var report = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "ReviewRestoredSecurity.sql"), ct);
+        await using var connection = new NpgsqlConnection(db.Database.GetConnectionString());
+        await connection.OpenAsync(ct);
+        await using (var command = new NpgsqlCommand(report, connection))
+        await using (var reader = await command.ExecuteReaderAsync(ct))
+        {
+            Assert.True(await reader.ReadAsync(ct));
+            Assert.Equal(1L, reader["outstanding_notices"]);
+            Assert.Equal(0L, reader["eligible_roots"]);
+            Assert.False(await reader.ReadAsync(ct));
+        }
+        foreach (var sql in new[]
+        {
+            """UPDATE "SecurityAuditEvents" SET "Action" = 'changed'""",
+            """UPDATE "SecurityAuditEvents" SET "PendingNotification" = NULL, "ProtectedRecipient" = NULL""",
+            """DELETE FROM "SecurityAuditEvents" """
+        })
+        {
+            var error = await Assert.ThrowsAsync<PostgresException>(() => db.Database.ExecuteSqlRawAsync(sql, ct));
+            Assert.Equal("42501", error.SqlState);
+        }
+    }
+
+    [Fact]
     public async Task Upgrade_PreservesCredentialsActivationQueueAndQuotas_AndExpiresLegacyUserGrants()
     {
         var ct = TestContext.Current.CancellationToken;

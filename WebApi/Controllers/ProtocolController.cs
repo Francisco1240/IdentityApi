@@ -1,5 +1,8 @@
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Text.Json;
+using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore;
@@ -18,7 +21,8 @@ namespace WebApi.Controllers;
 [ApiExplorerSettings(IgnoreApi = true)]
 public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpenIddictApplicationManager apps,
     IOpenIddictAuthorizationManager grants, IOpenIddictScopeManager scopes, SessionAccess sessions,
-    ApplicationDbContext db, SessionRevocationService revocations) : Controller
+    ApplicationDbContext db, SessionRevocationService revocations,
+    IDataProtectionProvider protection, IAntiforgery antiforgery) : Controller
 {
     private const string Server = OpenIddictServerAspNetCoreDefaults.AuthenticationScheme;
     private OpenIddictRequest Protocol => HttpContext.GetOpenIddictServerRequest()!;
@@ -35,8 +39,7 @@ public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpen
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         var user = cookie is null ? null : await sessions.LockCurrentAsync(cookie, ct);
         var app = await apps.FindByClientIdAsync(request.ClientId!, ct);
-        if (app is null || await apps.GetConsentTypeAsync(app, ct) != ConsentTypes.Implicit ||
-            request.HasPromptValue(PromptValues.Consent))
+        if (app is null || await apps.GetConsentTypeAsync(app, ct) != ConsentTypes.Implicit)
             return Reject(Errors.ConsentRequired);
 
         var admin = request.GetScopes().Any(IdentityServer.Administrative.Contains);
@@ -44,22 +47,33 @@ public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpen
             !await apps.HasPermissionAsync(app, Permissions.GrantTypes.RefreshToken, ct)))
             return Reject(Errors.InvalidScope);
 
+        var decision = Request.HasFormContentType && (await Request.ReadFormAsync(ct)).ContainsKey("decision");
+        var consent = request.HasScope(Scopes.OfflineAccess) || request.HasPromptValue(PromptValues.Consent);
+        if (decision && !consent) return Reject(Errors.AccessDenied);
         if (user is null || cookie is null || request.HasPromptValue(PromptValues.Login) ||
             !long.TryParse(cookie!.FindFirstValue(SessionAccess.Started), out var start) ||
             request.MaxAge is long age && DateTimeOffset.UtcNow.ToUnixTimeSeconds() - start >= age)
         {
-            if (request.HasPromptValue(PromptValues.None)) return Reject(Errors.LoginRequired);
+            if (decision || request.HasPromptValue(PromptValues.None)) return Reject(Errors.LoginRequired);
             var parameters = Request.HasFormContentType
                 ? (IEnumerable<KeyValuePair<string, Microsoft.Extensions.Primitives.StringValues>>)await Request.ReadFormAsync(ct)
                 : Request.Query;
             var target = QueryHelpers.AddQueryString("/connect/authorize",
-                parameters.Where(p => p.Key is not ("prompt" or "max_age")));
+                parameters.Where(p => p.Key is not ("prompt" or "max_age" or "proof" or "__RequestVerificationToken")));
+            if (request.HasPromptValue(PromptValues.Consent))
+                target = QueryHelpers.AddQueryString(target, "prompt", PromptValues.Consent);
             return RedirectToPage("/Account/Login", new { returnUrl = target });
         }
         if (admin && !await sessions.CanAdministerAsync(user, cookie, true, ct)) return Reject(Errors.AccessDenied);
 
         var session = cookie.FindFirstValue(SessionAccess.Session);
         if (session is null) return Reject(Errors.LoginRequired);
+        if (consent)
+        {
+            if (request.HasPromptValue(PromptValues.None)) return Reject(Errors.ConsentRequired);
+            var result = await ConsentAsync(request, session, decision);
+            if (result != null) return result;
+        }
         var subject = user.Id.ToString();
         var descriptor = new OpenIddictAuthorizationDescriptor
         {
@@ -77,6 +91,29 @@ public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpen
         principal.SetAuthorizationId(await grants.GetIdAsync(grant, ct));
         principal.SetScopes(request.GetScopes());
         return await IssueAsync(principal, user, ct);
+    }
+
+    private async Task<IActionResult?> ConsentAsync(OpenIddictRequest request, string session, bool decision)
+    {
+        var parameters = request.GetParameters()
+            .Where(p => p.Key is not ("decision" or "proof" or "__RequestVerificationToken"))
+            .OrderBy(p => p.Key, StringComparer.Ordinal)
+            .ToDictionary(p => p.Key, p => (string?)p.Value ?? "");
+        var binding = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(parameters)));
+        var protector = protection.CreateProtector("IdentityApi.Consent.v1", session).ToTimeLimitedDataProtector();
+        if (decision)
+        {
+            if (Request.Form["decision"] != "allow" || !await antiforgery.IsRequestValidAsync(HttpContext))
+                return Reject(Errors.AccessDenied);
+            try
+            {
+                if (protector.Unprotect(Request.Form["proof"].ToString()) == binding) return null;
+            }
+            catch (CryptographicException) { }
+            return Reject(Errors.AccessDenied);
+        }
+        ViewData["Proof"] = protector.Protect(binding, TimeSpan.FromMinutes(5));
+        return View("~/Views/Consent.cshtml", parameters);
     }
 
     [HttpPost("~/connect/token")]
@@ -126,18 +163,30 @@ public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpen
 
     private async Task<IActionResult> IssueAsync(ClaimsPrincipal principal, ApplicationUser? user, CancellationToken ct)
     {
-        var audiences = new HashSet<string>();
-        await foreach (var resource in scopes.ListResourcesAsync(principal.GetScopes(), ct))
+        var granted = principal.GetScopes();
+        var administrative = granted.Any(IdentityServer.Administrative.Contains);
+        var personal = granted.Any(IdentityServer.Personal.Contains);
+        if (administrative && personal) return Reject(Errors.InvalidScope);
+
+        // A narrower refresh can drop the last API scope. Keep the resource from
+        // the protected grant and reject conflicting or legacy mixed audiences.
+        var audiences = new HashSet<string>(StringComparer.Ordinal);
+        if (user != null && (Protocol.IsAuthorizationCodeGrantType() || Protocol.IsRefreshTokenGrantType()))
+        {
+            var original = principal.GetResources();
+            if (original.Length != 1) return Reject(Errors.InvalidGrant);
+            audiences.Add(original[0]);
+        }
+        await foreach (var resource in scopes.ListResourcesAsync(granted, ct))
             audiences.Add(resource);
         if (user is not null)
         {
-            if (principal.GetScopes().Any(IdentityServer.Administrative.Contains) ||
-                principal.GetScopes().Any(IdentityServer.Personal.Contains) || audiences.Count == 0)
+            if (administrative || personal || audiences.Count == 0)
                 audiences.Add(IdentityServer.Audience);
             principal.SetClaim(Claims.Email, principal.HasScope(Scopes.Email) ? user.Email : null);
             principal.SetClaim(Claims.EmailVerified, principal.HasScope(Scopes.Email) ? user.EmailConfirmed : (bool?)null);
         }
-        if (audiences.Count == 0) return Reject(Errors.InvalidScope);
+        if (audiences.Count != 1) return Reject(Errors.InvalidScope);
         principal.SetResources(audiences);
         principal.SetDestinations(claim => claim.Type switch
         {

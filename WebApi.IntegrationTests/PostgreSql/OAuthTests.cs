@@ -14,6 +14,8 @@ using Microsoft.Extensions.DependencyInjection;
 using OpenIddict.Abstractions;
 using OpenIddict.Server;
 using Microsoft.Extensions.Options;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.TestHost;
 using WebApi.Authentication;
 
 namespace WebApi.IntegrationTests.PostgreSql;
@@ -32,29 +34,32 @@ public sealed partial class OAuthTests(PostgreSqlFixture fixture) : PostgreSqlTe
     }
     private readonly TestClock clock = new();
 
+    private string Certificate(DirectoryInfo directory, string name, int days = 2)
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=" + name, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(days));
+        var path = Path.Combine(directory.FullName, name + ".pfx");
+        File.WriteAllBytes(path, certificate.Export(X509ContentType.Pfx, secret));
+        return path;
+    }
+
     private async Task WithServerAsync(Func<WebApplicationFactory<Program>, HttpClient, Task> test,
         int readLimit = 120, int protocolLimit = 60, int capacity = 5000)
     {
         var directory = Directory.CreateTempSubdirectory("identity-oauth-");
         try
         {
-            string Certificate(string name)
-            {
-                using var rsa = RSA.Create(2048);
-                var request = new CertificateRequest("CN=" + name, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-                using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(2));
-                var path = Path.Combine(directory.FullName, name + ".pfx");
-                File.WriteAllBytes(path, certificate.Export(X509ContentType.Pfx, secret));
-                return path;
-            }
-
             var config = new Dictionary<string, string?>
             {
                 ["OAuth:Enabled"] = "true", ["OAuth:Issuer"] = "https://localhost",
-                ["OAuth:Signing:Path"] = Certificate("signing"), ["OAuth:Signing:Password"] = secret,
-                ["OAuth:Encryption:Path"] = Certificate("encryption"), ["OAuth:Encryption:Password"] = secret,
+                ["OAuth:Signing:Path"] = Certificate(directory, "signing"), ["OAuth:Signing:Password"] = secret,
+                ["OAuth:Encryption:Path"] = Certificate(directory, "encryption"), ["OAuth:Encryption:Password"] = secret,
                 ["OAuth:Resources:reports.read"] = "reports-api", ["OAuth:Clients:service:Kind"] = "Service",
                 ["OAuth:Clients:service:Secret"] = secret, ["OAuth:Clients:service:Scopes:0"] = "reports.read",
+                ["OAuth:Clients:reports:Kind"] = "Public", ["OAuth:Clients:reports:Refresh"] = "true",
+                ["OAuth:Clients:reports:Scopes:0"] = "reports.read",
+                ["OAuth:Clients:reports:RedirectUri"] = Callback, ["OAuth:Clients:reports:LogoutUri"] = Callback,
                 ["OAuth:Clients:portal:Kind"] = "Public", ["OAuth:Clients:portal:Refresh"] = "true",
                 ["OAuth:Clients:portal:Scopes:0"] = "identity.account.read",
                 ["OAuth:Clients:portal:Scopes:1"] = "identity.sessions.read",
@@ -71,6 +76,8 @@ public sealed partial class OAuthTests(PostgreSqlFixture fixture) : PostgreSqlTe
             {
                 foreach (var pair in config) b.UseSetting(pair.Key, pair.Value);
                 b.ConfigureServices(services => services.AddSingleton<TimeProvider>(clock));
+                b.ConfigureTestServices(services => services.AddSingleton<IDataProtectionProvider>(_ =>
+                    DataProtectionProvider.Create(new DirectoryInfo(directory.FullName))));
             });
             using var client = host.CreateClient(new WebApplicationFactoryClientOptions
                 { BaseAddress = new Uri("https://localhost"), AllowAutoRedirect = false });
@@ -88,6 +95,53 @@ public sealed partial class OAuthTests(PostgreSqlFixture fixture) : PostgreSqlTe
     }
 
     [Fact]
+    public Task Refresh_ReducingScopesCannotSwitchTheResource() => WithServerAsync(async (host, client) =>
+    {
+        using var setup = host.Services.CreateScope();
+        await AdministrationTests.CreateActiveAsync(setup.ServiceProvider, Email);
+        var code = await Code(client, "reports", "openid offline_access reports.read", true);
+        var original = await Json(await Post(client, "/connect/token", code));
+        var renewed = await Json(await Post(client, "/connect/token", new()
+        {
+            ["client_id"] = "reports", ["grant_type"] = "refresh_token", ["scope"] = "openid",
+            ["refresh_token"] = original.GetProperty("refresh_token").GetString()!
+        }));
+        static JsonElement Payload(JsonElement response) => JsonSerializer.Deserialize<JsonElement>(
+            WebEncoders.Base64UrlDecode(response.GetProperty("access_token").GetString()!.Split('.')[1]));
+        Assert.Equal("reports-api", Payload(original).GetProperty("aud").GetString());
+        Assert.Equal("reports-api", Payload(renewed).GetProperty("aud").GetString());
+        Assert.DoesNotContain("reports.read", Payload(renewed).GetProperty("scope").GetString()!.Split(' '));
+    });
+
+    [Fact]
+    public Task Rotation_PreservesExistingRefreshAndPublishesBothSigningKeys() => WithServerAsync(async (host, client) =>
+    {
+        using var setup = host.Services.CreateScope();
+        await AdministrationTests.CreateActiveAsync(setup.ServiceProvider, Email);
+        var offline = await AuthorizePersonal(client);
+        var config = host.Services.GetRequiredService<IConfiguration>().GetSection("OAuth");
+        await Provisioning.ClientsAsync(setup.ServiceProvider, config, Token);
+        var directory = Directory.GetParent(config["Signing:Path"]!)!;
+        await using var replica = host.WithWebHostBuilder(b =>
+        {
+            foreach (var purpose in new[] { "Signing", "Encryption" })
+            {
+                b.UseSetting($"OAuth:Previous{purpose}:Path", config[purpose + ":Path"]);
+                b.UseSetting($"OAuth:Previous{purpose}:Password", secret);
+                b.UseSetting($"OAuth:{purpose}:Path", Certificate(directory, "next" + purpose, 10));
+            }
+        });
+        using var other = replica.CreateClient(new WebApplicationFactoryClientOptions { BaseAddress = new Uri("https://localhost") });
+        var discovery = await other.GetFromJsonAsync<JsonElement>("/.well-known/openid-configuration", Token);
+        var keys = await other.GetFromJsonAsync<JsonElement>(discovery.GetProperty("jwks_uri").GetString(), Token);
+        Assert.Equal(2, keys.GetProperty("keys").GetArrayLength());
+        var renewed = await Json(await Refresh(other, offline));
+        static string Kid(JsonElement response) => JsonSerializer.Deserialize<JsonElement>(
+            WebEncoders.Base64UrlDecode(response.GetProperty("access_token").GetString()!.Split('.')[0])).GetProperty("kid").GetString()!;
+        Assert.NotEqual(Kid(offline), Kid(renewed));
+    });
+
+    [Fact]
     public Task TokenThrottle_AppliesBeforeClientAuthentication_HealthRemainsAvailable() =>
         WithServerAsync(async (host, client) =>
         {
@@ -103,6 +157,15 @@ public sealed partial class OAuthTests(PostgreSqlFixture fixture) : PostgreSqlTe
     [Fact]
     public Task Discovery_ServiceAudience_SecretAndScopeEnforcement() => WithServerAsync(async (host, client) =>
     {
+        using var scope = host.Services.CreateScope();
+        var mixed = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Resources:reports.read"] = "reports-api", ["Clients:mixed:Kind"] = "Public",
+            ["Clients:mixed:RedirectUri"] = Callback, ["Clients:mixed:LogoutUri"] = Callback,
+            ["Clients:mixed:Scopes:0"] = "identity.account.read", ["Clients:mixed:Scopes:1"] = "reports.read"
+        }).Build();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Provisioning.ClientsAsync(scope.ServiceProvider, mixed, Token));
         var discovery = await client.GetFromJsonAsync<JsonElement>("/.well-known/openid-configuration", Token);
         Assert.Equal("S256", Assert.Single(discovery.GetProperty("code_challenge_methods_supported").EnumerateArray()).GetString());
         var keys = await client.GetFromJsonAsync<JsonElement>(discovery.GetProperty("jwks_uri").GetString(), Token);
@@ -169,6 +232,16 @@ public sealed partial class OAuthTests(PostgreSqlFixture fixture) : PostgreSqlTe
             Assert.Equal(HttpStatusCode.Redirect, signedIn.StatusCode);
             redirect = await client.GetAsync(signedIn.Headers.Location, Token);
         }
+        if (scopes.Split(' ').Contains("offline_access"))
+        {
+            Assert.Equal(HttpStatusCode.OK, redirect.StatusCode);
+            var fields = QueryHelpers.ParseQuery(new Uri(client.BaseAddress!, url).Query)
+                .ToDictionary(p => p.Key, p => p.Value.ToString());
+            fields["__RequestVerificationToken"] = await Field(redirect);
+            fields["proof"] = await Field(redirect, "proof");
+            fields["decision"] = "allow";
+            redirect = await Post(client, "/connect/authorize", fields);
+        }
         Assert.Equal(HttpStatusCode.Redirect, redirect.StatusCode);
         var uri = redirect.Headers.Location!;
         Assert.Equal(Callback, uri.GetLeftPart(UriPartial.Path));
@@ -213,6 +286,36 @@ public sealed partial class OAuthTests(PostgreSqlFixture fixture) : PostgreSqlTe
             WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32)), Token);
         Assert.Equal(HttpStatusCode.BadRequest, plain.StatusCode);
         Assert.Contains("invalid_request", await plain.Content.ReadAsStringAsync(Token));
+    });
+
+    [Fact]
+    public Task OfflineConsent_RequiresInteractionAndBindsTheApprovedScopes() => WithServerAsync(async (host, client) =>
+    {
+        using var setup = host.Services.CreateScope();
+        await AdministrationTests.CreateActiveAsync(setup.ServiceProvider, Email);
+        await Login(client);
+        var fields = new Dictionary<string, string>
+        {
+            ["client_id"] = "portal", ["response_type"] = "code", ["redirect_uri"] = Callback,
+            ["scope"] = "openid offline_access", ["prompt"] = "none", ["code_challenge_method"] = "S256",
+            ["code_challenge"] = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32))
+        };
+        async Task Denied(string error)
+        {
+            var response = await Post(client, "/connect/authorize", fields);
+            Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+            Assert.Equal(error, QueryHelpers.ParseQuery(response.Headers.Location!.Query)["error"].ToString());
+        }
+        await Denied("consent_required");
+        fields["prompt"] = "consent";
+        var page = await Post(client, "/connect/authorize", fields);
+        fields["proof"] = await Field(page, "proof");
+        fields["__RequestVerificationToken"] = await Field(page);
+        fields["decision"] = "deny";
+        await Denied("access_denied");
+        fields["decision"] = "allow";
+        fields["scope"] += " identity.sessions.manage";
+        await Denied("access_denied");
     });
 
     [Fact]

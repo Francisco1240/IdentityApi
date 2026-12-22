@@ -47,7 +47,7 @@ public static class TelemetryConfiguration
             .WithMetrics(metrics =>
             {
                 metrics.AddMeter("Microsoft.AspNetCore.Hosting", "Microsoft.AspNetCore.Server.Kestrel",
-                    "Microsoft.AspNetCore.RateLimiting", "System.Runtime", Persistence.Email.ConfirmationEmailMetrics.MeterName);
+                    "Microsoft.AspNetCore.RateLimiting", "System.Runtime", "IdentityApi.Security", Persistence.Email.ConfirmationEmailMetrics.MeterName);
                 // Kestrel reports the local listener address. Exemplars can carry excluded dimensions.
                 metrics.AddView("kestrel.*", new MetricStreamConfiguration { ExcludedTagKeys = ["server.address"] })
                     .SetExemplarFilter(ExemplarFilterType.AlwaysOff);

@@ -8,6 +8,7 @@
 @Html.AntiForgeryToken()
 @if (Model.SecondFactor)
 {
+    <p>Use a fresh code. If you just used one, wait for the next code.</p>
     <label>Authenticator code <input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
 }
 else

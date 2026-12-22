@@ -36,6 +36,10 @@ public sealed class ConfirmationEmailProcessorTests(PostgreSqlFixture fixture) :
         var pending = await db.Set<SecurityAuditEvent>().AsNoTracking().SingleAsync(e => e.PendingNotification != null, Token);
         Assert.Equal(deleted, pending.UserId);
         Assert.NotNull(pending.ProtectedRecipient);
+        using var metrics = new ActivationMeasurements();
+        await processor.RecordQueueAsync(Token);
+        Assert.Equal(1, metrics.Gauge("pending_notices"));
+        Assert.True(metrics.Gauge("oldest_notice") >= 0);
     }
 
     [Fact]

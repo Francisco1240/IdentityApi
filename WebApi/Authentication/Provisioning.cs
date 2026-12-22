@@ -37,7 +37,8 @@ public static class Provisioning
             var machine = kind == "Service";
             var admin = kind == "Admin";
             var secret = entry["Secret"];
-            if (kind is not ("Public" or "Web" or "Service" or "Admin") || id.Length > 100 ||
+            if (kind is not ("Public" or "Web" or "Service" or "Admin") || id.Length is 0 or > 100 ||
+                id.Any(char.IsControl) ||
                 Guid.TryParse(id, out _) || (kind == "Public" ? secret != null : string.IsNullOrWhiteSpace(secret) || secret.Length < 32))
                 throw new InvalidOperationException("Invalid client registration.");
             var app = new OpenIddictApplicationDescriptor
@@ -61,19 +62,32 @@ public static class Provisioning
                     foreach (var permission in IdentityServer.Administrative)
                         app.Permissions.Add(Permissions.Prefixes.Scope + permission);
             }
+            var resources = new HashSet<string>();
+            if (admin) resources.Add(IdentityServer.Audience);
             foreach (var scope in entry.GetSection("Scopes").Get<string[]>() ?? [])
             {
-                if (!machine && IdentityServer.Personal.Contains(scope))
+                if (!machine && !admin && IdentityServer.Personal.Contains(scope))
                 {
+                    resources.Add(IdentityServer.Audience);
                     app.Permissions.Add(Permissions.Prefixes.Scope + scope);
                     continue;
                 }
                 if (admin || scope.StartsWith("identity.", StringComparison.OrdinalIgnoreCase) || config["Resources:" + scope] is null)
                     throw new InvalidOperationException("Unregistered scope.");
+                resources.Add(config["Resources:" + scope]!);
                 app.Permissions.Add(Permissions.Prefixes.Scope + scope);
             }
+            if (resources.Count > 1 || machine && resources.Count == 0)
+                throw new InvalidOperationException("Each client must target one API.");
             if (await apps.FindByClientIdAsync(id, ct) is { } previous)
             {
+                if (await apps.GetClientTypeAsync(previous, ct) == app.ClientType &&
+                    await apps.GetConsentTypeAsync(previous, ct) == app.ConsentType &&
+                    app.Permissions.SetEquals(await apps.GetPermissionsAsync(previous, ct)) &&
+                    app.RedirectUris.Select(u => u.AbsoluteUri).ToHashSet().SetEquals(await apps.GetRedirectUrisAsync(previous, ct)) &&
+                    app.PostLogoutRedirectUris.Select(u => u.AbsoluteUri).ToHashSet().SetEquals(await apps.GetPostLogoutRedirectUrisAsync(previous, ct)) &&
+                    (secret == null || await apps.ValidateClientSecretAsync(previous, secret, ct)))
+                    continue;
                 var appId = (await apps.GetIdAsync(previous, ct))!;
                 await services.GetRequiredService<IOpenIddictAuthorizationManager>().RevokeByApplicationIdAsync(appId, ct);
                 await services.GetRequiredService<IOpenIddictTokenManager>().RevokeByApplicationIdAsync(appId, ct);

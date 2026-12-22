@@ -21,7 +21,7 @@ jobs:
           global-json-file: global.json
 
       - name: Restore
-        run: dotnet restore IdentityApi.sln
+        run: dotnet restore IdentityApi.sln -p:NuGetAuditMode=all -p:WarningsAsErrors=NU1903%3BNU1904
 
       - name: Build
         run: dotnet build IdentityApi.sln --configuration Release --no-restore

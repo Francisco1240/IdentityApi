@@ -19,7 +19,7 @@ public sealed class ApiFactory(string minimumLevel = "Information",
     public static readonly Guid FailureId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
     public const string SensitiveMessage = "password=synthetic-secret /private/customer/file.sql";
 
-    // Production test hosts must never inherit real SMTP credentials or destinations.
+    // Testing test hosts must never inherit real SMTP credentials or destinations.
     internal static void ConfigureTestEmail(IWebHostBuilder builder) =>
         builder.ConfigureAppConfiguration((_, configuration) =>
             configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -39,8 +39,8 @@ public sealed class ApiFactory(string minimumLevel = "Information",
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
-        // Production skips startup migrations; this host never opens a database connection.
-        builder.UseEnvironment("Production");
+        // Testing skips startup migrations; this host never opens a database connection.
+        builder.UseEnvironment("Testing");
         ConfigureTestEmail(builder);
         builder.UseSetting("OpenTelemetry:OtlpEnabled", "false");
         builder.UseSetting("DataProtection:KeysPath", keysPath ?? string.Empty);
@@ -58,7 +58,8 @@ public sealed class ApiFactory(string minimumLevel = "Information",
         builder.ConfigureTestServices(services =>
         {
             // Producer tests inspect pending work. Consumer tests run the processor explicitly.
-            services.Remove(services.Single(d => d.ImplementationType == typeof(WebApi.BackgroundServices.ConfirmationEmailWorker)));
+            if (!string.Equals(builder.GetSetting("Maintenance"), "true", StringComparison.OrdinalIgnoreCase))
+                services.Remove(services.Single(d => d.ImplementationType == typeof(WebApi.BackgroundServices.ConfirmationEmailWorker)));
             // Only key persistence tests use a private temporary directory.
             if (keysPath is null)
             {

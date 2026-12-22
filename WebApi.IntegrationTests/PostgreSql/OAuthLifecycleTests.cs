@@ -57,14 +57,41 @@ public sealed partial class OAuthTests
         return (await manager.GetAuthenticatorKeyAsync(user))!;
     }
 
-    private static async Task LoginMfa(HttpClient client, string key)
+    // Use increasing steps within each flow so crossing a 30s boundary cannot repeat a code.
+    private static async Task LoginMfa(HttpClient client, string key, int offset = 0)
     {
         var page = await Login(client);
         Assert.Equal(HttpStatusCode.Redirect, (await Post(client, "/account/login", new()
         {
-            ["code"] = AuthenticatorCode(key), ["__RequestVerificationToken"] = await Field(page)
+            ["code"] = AuthenticatorCode(key, offset), ["__RequestVerificationToken"] = await Field(page)
         })).StatusCode);
     }
+
+    [Fact]
+    public Task Totp_ConcurrentSessions_OnlyOneCanConsumeTheSameCode() => WithServerAsync(async (host, first) =>
+    {
+        using var setup = host.Services.CreateScope();
+        var id = await AdministrationTests.CreateActiveAsync(setup.ServiceProvider, Email);
+        var key = await EnableAsync(setup.ServiceProvider, id);
+        await using var replica = host.WithWebHostBuilder(_ => { });
+        using var second = replica.CreateClient(new WebApplicationFactoryClientOptions
+            { BaseAddress = new Uri("https://localhost"), AllowAutoRedirect = false });
+        var a = await Field(await Login(first));
+        var b = await Field(await Login(second));
+        var code = AuthenticatorCode(key);
+        Task<HttpResponseMessage> Verify(HttpClient client, string csrf) =>
+            Post(client, "/account/login", new() { ["code"] = code, ["__RequestVerificationToken"] = csrf });
+        var results = await Task.WhenAll(Verify(first, a), Verify(second, b));
+        Assert.Single(results, r => r.StatusCode == HttpStatusCode.Redirect);
+        Assert.Single(results, r => r.StatusCode == HttpStatusCode.OK);
+        using var read = host.Services.CreateScope();
+        var record = await read.ServiceProvider.GetRequiredService<ApplicationDbContext>().UserTokens
+            .SingleAsync(t => t.UserId == id && t.Name == "TotpUses", Token);
+        Assert.DoesNotContain(code, record.Value!);
+        var signedIn = results[0].StatusCode == HttpStatusCode.Redirect ? first : second;
+        var replay = await Form(signedIn, "mfa/recovery-codes", ("password", Password), ("code", code));
+        Assert.Contains("Verification failed", await replay.Content.ReadAsStringAsync(Token));
+    });
 
     private static async Task<JsonElement> AuthorizePersonal(HttpClient client)
     {
@@ -231,10 +258,10 @@ public sealed partial class OAuthTests
         var key = await EnableAsync(setup.ServiceProvider, id);
         await Provisioning.RootAsync(setup.ServiceProvider, id, Token);
         await LoginMfa(client, key);
-        var denied = await Form(client, "mfa/disable", ("password", Password), ("code", AuthenticatorCode(key)));
+        var denied = await Form(client, "mfa/disable", ("password", Password), ("code", AuthenticatorCode(key, 1)));
         Assert.Contains("Verification failed", await denied.Content.ReadAsStringAsync(Token));
         const string address = "new-root@example.test";
-        var request = await Form(client, "change-email", ("password", Password), ("factor", AuthenticatorCode(key)), ("email", address));
+        var request = await Form(client, "change-email", ("password", Password), ("factor", AuthenticatorCode(key, 2)), ("email", address));
         Assert.Contains("Request processed", await request.Content.ReadAsStringAsync(Token));
         var db = setup.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         using var send = host.Services.CreateScope();
@@ -264,7 +291,7 @@ public sealed partial class OAuthTests
         var id = await AdministrationTests.CreateActiveAsync(setup.ServiceProvider, Email);
         var key = await EnableAsync(setup.ServiceProvider, id);
         await LoginMfa(client, key);
-        var codes = await Form(client, "mfa/recovery-codes", ("password", Password), ("code", AuthenticatorCode(key)));
+        var codes = await Form(client, "mfa/recovery-codes", ("password", Password), ("code", AuthenticatorCode(key, 1)));
         var values = Regex.Matches(await codes.Content.ReadAsStringAsync(Token), "<code>([^<]+)").Select(m => m.Groups[1].Value).ToArray();
         Assert.Equal(10, values.Length);
         var db = setup.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -290,7 +317,7 @@ public sealed partial class OAuthTests
             ["__RequestVerificationToken"] = await Field(retry), ["code"] = AuthenticatorCode(replacement)
         });
         Assert.Equal(HttpStatusCode.Redirect, complete.StatusCode);
-        await LoginMfa(client, replacement);
+        await LoginMfa(client, replacement, 1);
         using var read = host.Services.CreateScope();
         var manager = read.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         Assert.Equal(0, await manager.CountRecoveryCodesAsync((await manager.FindByIdAsync(id.ToString()))!));
@@ -393,7 +420,7 @@ public sealed partial class OAuthTests
             var id = await AdministrationTests.CreateActiveAsync(setup.ServiceProvider, Email);
             var old = await EnableAsync(setup.ServiceProvider, id);
             await LoginMfa(client, old);
-            var begin = await Form(client, "mfa/replace", ("password", Password), ("code", AuthenticatorCode(old)));
+            var begin = await Form(client, "mfa/replace", ("password", Password), ("code", AuthenticatorCode(old, 1)));
             var key = Regex.Match(await begin.Content.ReadAsStringAsync(Token), "<code>([^<]+)").Groups[1].Value;
             Assert.NotEmpty(key);
             var proof = await Field(begin, "proof");
@@ -403,10 +430,10 @@ public sealed partial class OAuthTests
             var manager = read.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
             Assert.Equal(old, await manager.GetAuthenticatorKeyAsync((await manager.FindByIdAsync(id.ToString()))!));
             Assert.Equal(HttpStatusCode.Redirect, (await Form(client, "mfa/replace", ("proof", proof),
-                ("code", AuthenticatorCode(key)))).StatusCode);
+                ("code", AuthenticatorCode(key, -1)))).StatusCode);
             await LoginMfa(client, key);
             Assert.Equal(HttpStatusCode.Redirect, (await Form(client, "mfa/disable", ("password", Password),
-                ("code", AuthenticatorCode(key)))).StatusCode);
+                ("code", AuthenticatorCode(key, 1)))).StatusCode);
             Assert.Equal(HttpStatusCode.Redirect, (await Login(client)).StatusCode);
         });
 
@@ -430,6 +457,6 @@ public sealed partial class OAuthTests
             new() { ["__RequestVerificationToken"] = await Field(page) })).StatusCode);
         Assert.Contains("Verification failed", await (await Form(client, "mfa/recover", ("code", AuthenticatorCode(pending))))
             .Content.ReadAsStringAsync(Token));
-        await LoginMfa(client, key);
+        await LoginMfa(client, key, 1);
     });
 }

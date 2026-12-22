@@ -12,6 +12,9 @@ public static class ConfirmationEmailMetrics
     internal static readonly Histogram<double> Processing = Meter.CreateHistogram<double>("identity.activation.processing", "s");
     private static readonly Counter<long> Attempts = Meter.CreateCounter<long>("identity.activation.attempts");
     private static readonly Counter<long> Retries = Meter.CreateCounter<long>("identity.activation.retries");
+    private static readonly Gauge<long> Notices = Meter.CreateGauge<long>("identity.activation.queue.pending_notices");
+    private static readonly Gauge<double> NoticeAge = Meter.CreateGauge<double>("identity.activation.queue.oldest_notice", "s");
+    internal static readonly Histogram<double> ProducerWait = Meter.CreateHistogram<double>("identity.activation.producer.wait", "s");
     private static readonly Gauge<long> Active = Meter.CreateGauge<long>("identity.activation.queue.active");
     private static readonly Gauge<double> Occupancy = Meter.CreateGauge<double>("identity.activation.queue.occupancy", "1");
     private static readonly Gauge<double> Oldest = Meter.CreateGauge<double>("identity.activation.queue.oldest_pending", "s");
@@ -42,13 +45,15 @@ public static class ConfirmationEmailMetrics
     internal static void Retry(bool exhausted) =>
         Retries.Add(1, new KeyValuePair<string, object?>("outcome", exhausted ? "exhausted" : "scheduled"));
 
-    internal static bool QueueEnabled => Active.Enabled || Occupancy.Enabled || Oldest.Enabled;
+    internal static bool QueueEnabled => Active.Enabled || Occupancy.Enabled || Oldest.Enabled || Notices.Enabled || NoticeAge.Enabled;
 
-    internal static void Queue(long active, int capacity, double oldestSeconds)
+    internal static void Queue(long active, int capacity, double oldestSeconds, long notices, double oldestNotice)
     {
         Active.Record(active);
         Occupancy.Record((double)active / capacity);
         Oldest.Record(oldestSeconds);
+        Notices.Record(notices);
+        NoticeAge.Record(oldestNotice);
     }
 
     internal static void Removed(int count, bool attempts)

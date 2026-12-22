@@ -12,6 +12,7 @@
 else if (Model.Enabled && Model.Operation == "mfa")
 {
     <p>Two-factor authentication is enabled. Remaining recovery codes: @Model.Remaining</p>
+    @if (Model.Remaining == 0) { <p>Generate recovery codes and store them separately before signing out.</p> }
     <a href="/account/mfa/replace">Replace authenticator</a>
     <a href="/account/mfa/recovery-codes">Generate recovery codes</a>
     <a href="/account/mfa/disable">Disable authenticator</a>
@@ -25,6 +26,7 @@ else
         @if (Model.Operation == "recover")
         {
             <label>Email <input type="email" name="email" autocomplete="username" required></label>
+            <p>Use a saved single-use recovery code. Email alone cannot replace an authenticator.</p>
             <label>Recovery code <input name="backup" autocomplete="off" required></label>
         }
         <label>Confirm your password <input type="password" name="password" autocomplete="current-password" required></label>

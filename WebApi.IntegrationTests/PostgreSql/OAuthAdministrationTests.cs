@@ -61,7 +61,7 @@ public sealed partial class OAuthTests
         Assert.DoesNotContain(key, stored);
         var enrollment = await Post(client, "/account/mfa", new()
         {
-            ["code"] = AuthenticatorCode(key), ["proof"] = await Field(setupKey, "proof"),
+            ["code"] = AuthenticatorCode(key, -1), ["proof"] = await Field(setupKey, "proof"),
             ["__RequestVerificationToken"] = await Field(setupKey)
         });
         Assert.Equal(HttpStatusCode.Redirect, enrollment.StatusCode);

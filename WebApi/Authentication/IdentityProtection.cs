@@ -27,6 +27,7 @@ internal static class IdentityProtection
             var category = http.Request.Path switch
             {
                 var path when path.StartsWithSegments("/account/forgot-password") && HttpMethods.IsPost(http.Request.Method) => "Recovery",
+                var path when path.StartsWithSegments("/account/mfa/recover") && HttpMethods.IsPost(http.Request.Method) => "MfaRecovery",
                 var path when path.StartsWithSegments("/account") || path.StartsWithSegments("/api/account") => "Account",
                 var path when path.StartsWithSegments("/connect/revocation") => "Revocation",
                 var path when path.StartsWithSegments("/api/admin") => "Admin",
@@ -36,9 +37,9 @@ internal static class IdentityProtection
             {
                 PermitLimit = app.Configuration.GetValue("OAuth:Limits:" + category, category switch
                 {
-                    "Recovery" => 5, "Account" => 10, "Revocation" => 30, "Admin" => 240, _ => 60
+                    "Recovery" or "MfaRecovery" => 5, "Account" => 10, "Revocation" => 30, "Admin" => 240, _ => 60
                 }),
-                Window = TimeSpan.FromMinutes(category == "Recovery" ? 15 : 1)
+                Window = TimeSpan.FromMinutes(category is "Recovery" or "MfaRecovery" ? 15 : 1)
             });
         });
         app.Lifetime.ApplicationStopped.Register(limiter.Dispose);

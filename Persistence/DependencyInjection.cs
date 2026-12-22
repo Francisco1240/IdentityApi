@@ -80,10 +80,12 @@ namespace Persistence
                 .AddRoles<ApplicationRole>()
                 .AddEntityFrameworkStores<ApplicationDbContext>()
                 .AddDefaultTokenProviders()
+                .AddTokenProvider<SingleUseAuthenticatorProvider>(TokenOptions.DefaultAuthenticatorProvider)
                 .AddTokenProvider<AccountTokenProvider>(AccountTokenProvider.NameId);
 
             // Replace only password validation, retaining Identity's native password hasher.
-            services.Replace(ServiceDescriptor.Scoped<IPasswordValidator<ApplicationUser>, PasswordLengthValidator>());
+            services.AddSingleton(_ => new CompromisedPasswords(configuration));
+            services.Replace(ServiceDescriptor.Scoped<IPasswordValidator<ApplicationUser>, PasswordPolicyValidator>());
             services.Replace(ServiceDescriptor.Scoped<IUserStore<ApplicationUser>, ProtectedAuthenticatorStore>());
             services.AddScoped<IUserRegistrationService, UserRegistrationService>();
             services.AddScoped<IUserAdministration, UserAdministration>();

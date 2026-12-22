@@ -23,6 +23,38 @@ public sealed class ActivateAccountTests(PostgreSqlFixture fixture) : PostgreSql
     private const string Password = "synthetic password for activation";
     private static CancellationToken Cancellation => TestContext.Current.CancellationToken;
 
+    [Fact]
+    public async Task Catalog_RejectsActivationChangeAndReset_WithoutChangingCredentials()
+    {
+        var file = Path.GetTempFileName();
+        try
+        {
+            static string Digest(byte[] data) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data));
+            File.WriteAllText(file, Digest(Encoding.UTF8.GetBytes(Password)));
+            await using var host = Api.WithWebHostBuilder(b =>
+            {
+                b.UseSetting("PasswordCatalog:Path", file);
+                b.UseSetting("PasswordCatalog:Sha256", Digest(File.ReadAllBytes(file)));
+            });
+            await WithAccountAsync(async (id, code) =>
+            {
+                using var scope = host.Services.CreateScope();
+                var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+                var failed = await sender.Send(new ActivateAccountCommand(id, code, Password), Cancellation);
+                Assert.Equal(AccountActivationErrors.Compromised, Assert.Single(Assert.IsType<ValidationResult>(failed).Errors));
+                const string allowed = Password + " ";
+                Assert.True((await sender.Send(new ActivateAccountCommand(id, code, allowed), Cancellation)).IsSuccess);
+                var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                var user = (await users.FindByIdAsync(id.ToString()))!;
+                var reset = await users.GeneratePasswordResetTokenAsync(user);
+                Assert.Equal("PasswordCompromised", Assert.Single((await users.ChangePasswordAsync(user, allowed, Password)).Errors).Code);
+                Assert.Equal("PasswordCompromised", Assert.Single((await users.ResetPasswordAsync(user, reset, Password)).Errors).Code);
+                Assert.True(await users.CheckPasswordAsync(user, allowed));
+            }, host.Services);
+        }
+        finally { File.Delete(file); }
+    }
+
     private sealed class ActivationClock : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;

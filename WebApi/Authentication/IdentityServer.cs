@@ -43,7 +43,7 @@ internal static class IdentityServer
             return value > 0 && value <= max ? value : throw new InvalidOperationException("Invalid OAuth lifetime.");
         }
         Limit("ReauthenticationMinutes", 5, 5);
-        foreach (var name in new[] { "Account", "Recovery", "Admin", "Protocol", "Revocation", "Read", "Write" })
+        foreach (var name in new[] { "Account", "Recovery", "MfaRecovery", "Admin", "Protocol", "Revocation", "Read", "Write" })
             if (config.GetValue("Limits:" + name, 1) < 1)
                 throw new InvalidOperationException("OAuth rate limits must be positive.");
         var origins = config.GetSection("BrowserOrigins").Get<string[]>() ?? [];
@@ -140,11 +140,19 @@ internal static class IdentityServer
             {
                 var signing = Load("Signing");
                 var encryption = Load("Encryption");
-                if (signing.GetPublicKeyString() == encryption.GetPublicKeyString())
-                    throw new InvalidOperationException("OAuth keys must be distinct.");
+                var keys = new HashSet<string> { signing.GetPublicKeyString(), encryption.GetPublicKeyString() };
+                if (keys.Count != 2) throw new InvalidOperationException("OAuth keys must be distinct.");
                 o.AddSigningCertificate(signing).AddEncryptionCertificate(encryption);
-                if (config["PreviousSigning:Path"] is not null) o.AddSigningCertificate(Load("PreviousSigning"));
-                if (config["PreviousEncryption:Path"] is not null) o.AddEncryptionCertificate(Load("PreviousEncryption"));
+                foreach (var name in new[] { "PreviousSigning", "PreviousEncryption" })
+                {
+                    if (config[name + ":Path"] is null) continue;
+                    var previous = Load(name);
+                    var current = name == "PreviousSigning" ? signing : encryption;
+                    if (!keys.Add(previous.GetPublicKeyString()) || previous.NotAfter >= current.NotAfter)
+                        throw new InvalidOperationException("Ambiguous OAuth key rotation.");
+                    if (name == "PreviousSigning") o.AddSigningCertificate(previous);
+                    else o.AddEncryptionCertificate(previous);
+                }
             }
             o.UseAspNetCore().EnableAuthorizationEndpointPassthrough().EnableTokenEndpointPassthrough()
                 .EnableUserInfoEndpointPassthrough().EnableEndSessionEndpointPassthrough();
@@ -165,15 +173,6 @@ internal static class IdentityServer
                     .RequireAuthenticatedUser().RequireAssertion(c => c.User.HasScope(scope)));
         });
 
-        X509Certificate2 Load(string name)
-        {
-            var cert = X509CertificateLoader.LoadPkcs12FromFile(config[name + ":Path"] ??
-                throw new InvalidOperationException("OAuth certificate required."), config[name + ":Password"],
-                X509KeyStorageFlags.EphemeralKeySet);
-            if (!cert.HasPrivateKey || cert.NotBefore.ToUniversalTime() > DateTime.UtcNow ||
-                cert.NotAfter.ToUniversalTime() <= DateTime.UtcNow)
-                throw new InvalidOperationException("Invalid OAuth certificate.");
-            return cert;
-        }
+        X509Certificate2 Load(string name) => DeploymentSecurity.Load(config.GetSection(name));
     }
 }

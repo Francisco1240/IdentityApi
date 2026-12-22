@@ -1,6 +1,5 @@
 using WebApi.BackgroundServices;
 using Application;
-using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Infrastructure;
@@ -28,23 +27,21 @@ try
     builder.Services.AddApplication();
     builder.Services.AddPersistence(builder.Configuration);
     var oauth = builder.Configuration.GetSection("OAuth");
-    var enabled = oauth.GetValue<bool>("Enabled");
+    var maintenance = builder.Configuration.GetValue<bool>("Maintenance");
+    var enabled = !maintenance && oauth.GetValue<bool>("Enabled");
     if (enabled) builder.Services.AddIdentityServer(oauth, builder.Environment.IsDevelopment());
     else builder.Services.Configure<MvcOptions>(o => o.Conventions.Add(new HideIdentityServer()));
     builder.Services.AddConfirmationEmail(builder.Configuration, builder.Environment);
     builder.Services.AddTrustedForwarding();
     builder.Services.AddUserRateLimiting();
-    builder.Services.AddHostedService<PendingRegistrationCleanupWorker>();
-    builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(45));
-    builder.Services.AddHostedService<ConfirmationEmailWorker>();
-    builder.Services.AddHostedService<ConfirmationEmailCleanupWorker>();
-
-    var protection = builder.Services.AddDataProtection().SetApplicationName("IdentityApi");
-    var keysPath = builder.Configuration["DataProtection:KeysPath"];
-    if (!string.IsNullOrWhiteSpace(keysPath))
+    if (!maintenance)
     {
-        protection.PersistKeysToFileSystem(new DirectoryInfo(keysPath));
+        builder.Services.AddHostedService<PendingRegistrationCleanupWorker>();
+        builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(45));
+        builder.Services.AddHostedService<ConfirmationEmailWorker>();
+        builder.Services.AddHostedService<ConfirmationEmailCleanupWorker>();
     }
+    builder.ConfigureProtection(maintenance);
 
     builder.Services.AddHealthChecks()
         .AddDbContextCheck<ApplicationDbContext>(
@@ -122,6 +119,7 @@ try
     });
 
     await using var app = builder.Build();
+    app.CheckDeployment();
     if (operation != null)
     {
         if (!enabled) return 1;
@@ -135,6 +133,17 @@ try
         return 0;
     }
     app.UseTrustedForwarding();
+    if (maintenance)
+    {
+        app.Run(context =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            context.Response.StatusCode = context.Request.Path == "/health/live" ? 200 : 503;
+            return Task.CompletedTask;
+        });
+        await app.RunAsync();
+        return 0;
+    }
 
     if (app.Environment.IsDevelopment())
     {

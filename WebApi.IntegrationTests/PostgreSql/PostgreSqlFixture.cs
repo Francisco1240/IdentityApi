@@ -57,7 +57,7 @@ public sealed class PostgreSqlFixture : IAsyncLifetime
         await using var db = CreateContext();
         await db.Database.ExecuteSqlRawAsync("""
             DELETE FROM "ConfirmationEmailAttempts";
-            DELETE FROM "SecurityAuditEvents";
+            TRUNCATE TABLE "SecurityAuditEvents";
             DELETE FROM "OpenIddictTokens";
             DELETE FROM "OpenIddictAuthorizations";
             DELETE FROM "OpenIddictScopes";
@@ -80,8 +80,8 @@ public sealed class PostgreSqlFixture : IAsyncLifetime
         using var scope = services.CreateScope();
         var environment = scope.ServiceProvider.GetRequiredService<IHostEnvironment>();
         var configured = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Database.GetConnectionString();
-        if (!environment.IsProduction() || configured != _connectionString)
-            throw new InvalidOperationException("The test host must use Production and the owned test database.");
+        if (!environment.IsEnvironment("Testing") || configured != _connectionString)
+            throw new InvalidOperationException("The test host must use Testing and the owned test database.");
     }
 
     public Task PauseDatabaseAsync(CancellationToken token) => _container!.PauseAsync(token);

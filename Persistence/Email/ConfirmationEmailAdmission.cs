@@ -1,4 +1,5 @@
 using System.Data;
+using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
@@ -14,8 +15,12 @@ public interface IConfirmationEmailAdmission
 internal sealed class ConfirmationEmailAdmission(ApplicationDbContext db,
     IOptions<ConfirmationEmailPolicyOptions> options) : IConfirmationEmailAdmission
 {
-    internal static Task LockProducersAsync(ApplicationDbContext context, CancellationToken cancellationToken) =>
-        context.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(45455, 4)", cancellationToken);
+    internal static async Task LockProducersAsync(ApplicationDbContext context, CancellationToken cancellationToken)
+    {
+        var start = Stopwatch.GetTimestamp();
+        await context.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(45455, 4)", cancellationToken);
+        ConfirmationEmailMetrics.ProducerWait.Record(Stopwatch.GetElapsedTime(start).TotalSeconds);
+    }
 
     // Called under the producer lock. Reserve the last available slot for an outstanding alert.
     internal static Task<bool> FullAsync(ApplicationDbContext db, int capacity, int needed, bool notification,

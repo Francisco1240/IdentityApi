@@ -1,0 +1,19 @@
+@model Dictionary<string,string>
+<!doctype html>
+<html lang="en"><head><title>Authorize access</title></head><body>
+<h1>Allow @Model["client_id"] to access your account?</h1>
+<p>Requested permissions: @Model.GetValueOrDefault("scope")</p>
+@if (Model.GetValueOrDefault("scope")?.Split(' ').Contains("offline_access") == true)
+{
+    <p>This application can continue accessing your account when you are not signed in.</p>
+}
+<form method="post" action="/connect/authorize">
+    @Html.AntiForgeryToken()
+    @foreach (var field in Model)
+    {
+        <input type="hidden" name="@field.Key" value="@field.Value" />
+    }
+    <input type="hidden" name="proof" value="@ViewData["Proof"]" />
+    <button name="decision" value="deny">Deny</button>
+    <button name="decision" value="allow">Allow</button>
+</form></body></html>

@@ -37,8 +37,8 @@ internal sealed class PostgreSqlApiFactory(string connectionString, string? keys
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
-        // Production prevents Program from applying migrations or loading Development User Secrets.
-        builder.UseEnvironment("Production");
+        // Testing prevents Program from applying migrations or loading Development User Secrets.
+        builder.UseEnvironment("Testing");
         ApiFactory.ConfigureTestEmail(builder);
         builder.UseSetting("OpenTelemetry:OtlpEnabled", "false");
         builder.UseSetting("DataProtection:KeysPath", keysPath ?? string.Empty);

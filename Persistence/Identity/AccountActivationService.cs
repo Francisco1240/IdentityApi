@@ -84,6 +84,7 @@ internal sealed class AccountActivationService(UserManager<ApplicationUser> user
 
         return errors switch
         {
+            [{ Code: "PasswordCompromised" }] => ValidationResult.WithErrors([AccountActivationErrors.Compromised]),
             [{ Code: "PasswordTooShort" }] => ValidationResult.WithErrors([RegistrationErrors.PasswordTooShort]),
             [{ Code: "PasswordTooLong" }] => ValidationResult.WithErrors([RegistrationErrors.PasswordTooLong]),
             _ => Result.Failure(AccountActivationErrors.Failed)

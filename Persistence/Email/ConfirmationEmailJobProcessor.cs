@@ -18,7 +18,7 @@ public sealed class ConfirmationEmailJobProcessor(ApplicationDbContext db, IConf
     public static TimeSpan MaximumLease { get; } = TimeSpan.FromMinutes(10);
 
     private sealed record Reservation(Guid Id, Guid? PreviousLock, short Attempts);
-    private sealed record QueueSnapshot(long Active, double OldestSeconds);
+    private sealed record QueueSnapshot(long Active, double OldestSeconds, long Notices, double NoticeAge);
 
     public async Task RecordQueueAsync(CancellationToken stoppingToken)
     {
@@ -31,12 +31,18 @@ public sealed class ConfirmationEmailJobProcessor(ApplicationDbContext db, IConf
         try
         {
             var snapshot = await db.Database.SqlQueryRaw<QueueSnapshot>("""
+                SELECT * FROM (
                 SELECT count(*) AS "Active",
                     GREATEST(0, extract(epoch FROM statement_timestamp() -
                         (min("CreatedAtUtc") FILTER (WHERE "Status" = 0))))::double precision AS "OldestSeconds"
-                FROM "ConfirmationEmailJobs" WHERE "Status" IN (0, 1)
+                FROM "ConfirmationEmailJobs" WHERE "Status" IN (0, 1)) jobs
+                CROSS JOIN (
+                    SELECT count(*) AS "Notices",
+                        GREATEST(0, extract(epoch FROM statement_timestamp() - min("OccurredAtUtc")))::double precision AS "NoticeAge"
+                    FROM "SecurityAuditEvents" WHERE "PendingNotification" IS NOT NULL) notices
                 """).SingleAsync(budget.Token);
-            ConfirmationEmailMetrics.Queue(snapshot.Active, options.Value.MaxActiveJobs, snapshot.OldestSeconds);
+            ConfirmationEmailMetrics.Queue(snapshot.Active, options.Value.MaxActiveJobs, snapshot.OldestSeconds,
+                snapshot.Notices, snapshot.NoticeAge);
         }
         catch (Exception) when (!stoppingToken.IsCancellationRequested)
         {
