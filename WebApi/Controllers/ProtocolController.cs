@@ -64,7 +64,7 @@ public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpen
                 target = QueryHelpers.AddQueryString(target, "prompt", PromptValues.Consent);
             return RedirectToPage("/Account/Login", new { returnUrl = target });
         }
-        if (admin && !await sessions.CanAdministerAsync(user, cookie, true, ct)) return Reject(Errors.AccessDenied);
+        if (admin && !await sessions.CanAdministerAsync(user, cookie, ct)) return Reject(Errors.AccessDenied);
 
         var session = cookie.FindFirstValue(SessionAccess.Session);
         if (session is null) return Reject(Errors.LoginRequired);
@@ -123,7 +123,7 @@ public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpen
         if (request.IsClientCredentialsGrantType())
         {
             if (request.GetScopes().Length == 0 || request.GetScopes().Any(s =>
-                s is "openid" or "email" or "profile" or "offline_access" ||
+                IdentityServer.IsProtocolScope(s) ||
                 IdentityServer.Administrative.Contains(s) || IdentityServer.Personal.Contains(s)))
                 return Reject(Errors.InvalidScope);
             var service = new ClaimsPrincipal(NewIdentity("client:" + request.ClientId));
@@ -147,7 +147,7 @@ public sealed class ProtocolController(UserManager<ApplicationUser> users, IOpen
                 !await apps.HasPermissionAsync(app, Permissions.Prefixes.Scope + scope, ct))
                 return Reject(Errors.InvalidGrant);
         if (principal.GetScopes().Any(IdentityServer.Administrative.Contains) &&
-            (request.IsRefreshTokenGrantType() || !await sessions.CanAdministerAsync(user, principal, true, ct)))
+            (request.IsRefreshTokenGrantType() || !await sessions.CanAdministerAsync(user, principal, ct)))
             return Reject(Errors.InvalidGrant);
         if (request.IsRefreshTokenGrantType() && request.GetScopes().Length != 0)
             principal.SetScopes(principal.GetScopes().Intersect(request.GetScopes()));

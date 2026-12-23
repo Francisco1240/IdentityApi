@@ -64,8 +64,12 @@ internal sealed class ConfirmationEmailDelivery(
             catch (Exception error)
             {
                 stoppingToken.ThrowIfCancellationRequested();
-                if (budget.IsCancellationRequested || !CanRetryPreparation(error))
-                    break;
+                var expired = budget.IsCancellationRequested;
+                var transient = CanRetryPreparation(error);
+                ConfirmationEmailMetrics.PreparationFailures.Add(1, new KeyValuePair<string, object?>(
+                    "category", expired ? "timeout" : transient ? "transient" : "permanent"));
+                if (expired) return Outcome.TransientFailure;
+                if (!transient) return Outcome.PermanentFailure;
                 continue;
             }
 

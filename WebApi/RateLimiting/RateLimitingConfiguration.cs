@@ -56,15 +56,18 @@ public static class RateLimitingConfiguration
             branch.Use(LimitBodyAsync);
         });
 
+    internal static string ClientIp(HttpContext http)
+    {
+        var ip = http.Connection.RemoteIpAddress;
+        if (ip?.IsIPv4MappedToIPv6 == true) ip = ip.MapToIPv4();
+        return ip?.ToString() ?? "unknown";
+    }
+
     private sealed class IpPolicy(UserRequestLimits.Window window) : IRateLimiterPolicy<string>
     {
         public RateLimitPartition<string> GetPartition(HttpContext http)
         {
-            var ip = http.Connection.RemoteIpAddress;
-            if (ip?.IsIPv4MappedToIPv6 == true)
-                ip = ip.MapToIPv4();
-
-            return RateLimitPartition.GetSlidingWindowLimiter(ip?.ToString() ?? "unknown", _ =>
+            return RateLimitPartition.GetSlidingWindowLimiter(ClientIp(http), _ =>
                 new SlidingWindowRateLimiterOptions
                 {
                     PermitLimit = window.PermitLimit,

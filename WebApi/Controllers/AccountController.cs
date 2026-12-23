@@ -1,3 +1,4 @@
+using Application.Abstractions.Identity;
 using Application.Users;
 using Mediator;
 using Microsoft.AspNetCore.Authorization;
@@ -14,6 +15,7 @@ namespace WebApi.Controllers;
 public sealed class AccountController(ISender sender) : ApiController(sender)
 {
     [HttpGet, Authorize(AccountRead)]
+    [ProducesResponseType(typeof(AccountDetails), 200)]
     public async Task<IActionResult> Account(CancellationToken ct)
     {
         var result = await Sender.Send(new CurrentAccountQuery(), ct);
@@ -21,6 +23,7 @@ public sealed class AccountController(ISender sender) : ApiController(sender)
     }
 
     [HttpGet("sessions"), Authorize(SessionsRead)]
+    [ProducesResponseType(typeof(IReadOnlyList<SessionSummary>), 200)]
     public async Task<IActionResult> Sessions(CancellationToken ct, int page = 1)
     {
         var result = await Sender.Send(new AccountSessionsQuery(page), ct);
@@ -28,9 +31,11 @@ public sealed class AccountController(ISender sender) : ApiController(sender)
     }
 
     [HttpDelete("sessions/{sessionId:guid}"), Authorize(SessionsManage)]
+    [ProducesResponseType(204)]
     public Task<IActionResult> Revoke(Guid sessionId, CancellationToken ct) => EndAsync(sessionId, ct);
 
     [HttpDelete("sessions"), Authorize(SessionsManage)]
+    [ProducesResponseType(204)]
     public Task<IActionResult> RevokeAll(CancellationToken ct) => EndAsync(null, ct);
 
     private async Task<IActionResult> EndAsync(Guid? sessionId, CancellationToken ct)

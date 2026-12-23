@@ -1,3 +1,4 @@
+using Application.Users;
 using Application.Abstractions.Email;
 using Application.Administration;
 using Microsoft.AspNetCore.Identity;
@@ -26,7 +27,7 @@ public sealed class AccountCredentials(ApplicationDbContext db, UserManager<Appl
     public async Task<bool> VerifyAsync(ApplicationUser user, string? password, string? factor)
     {
         if (!AccountEligibility.CanSignIn(user)) return false;
-        if (password is not { Length: > 0 and <= 256 } || !await users.CheckPasswordAsync(user, password) ||
+        if (password is not { Length: > 0 and <= PasswordPolicy.MaximumInputLength } || !await users.CheckPasswordAsync(user, password) ||
             user.TwoFactorEnabled && !await VerifyFactorAsync(user, factor))
         {
             await users.AccessFailedAsync(user);
@@ -43,14 +44,15 @@ public sealed class AccountCredentials(ApplicationDbContext db, UserManager<Appl
     public async Task<bool> ChangePasswordAsync(ApplicationUser user, string password, string next, CancellationToken ct)
     {
         if (password == next || !(await users.ChangePasswordAsync(user, password, next)).Succeeded) return false;
-        await ChangedAsync(user, "password.changed", EmailPurpose.PasswordChanged, ct);
+        await ChangedAsync(user, "password.changed", EmailPurpose.PasswordChanged, ct, rotateStamp: false);
         return true;
     }
 
-    private async Task ChangedAsync(ApplicationUser user, string action, EmailPurpose purpose, CancellationToken ct)
+    internal async Task ChangedAsync(ApplicationUser user, string action, EmailPurpose purpose, CancellationToken ct,
+        bool rotateStamp = true)
     {
-        // Identity already rotated the stamp on successful password/email mutation.
-        await sessions.RevokeAllAsync(user, action, ct, rotate: false);
+        // Identity already rotates the stamp on password/email mutation. MFA must also invalidate pending proofs.
+        await sessions.RevokeAllAsync(user, action, ct, rotate: rotateStamp);
         mail.Notify(user.Id, user.Email!, action, purpose);
         await db.SaveChangesAsync(ct);
     }
@@ -97,7 +99,7 @@ public sealed class AccountCredentials(ApplicationDbContext db, UserManager<Appl
             return false;
         }
         if (!(await users.ResetPasswordAsync(user, ticket.Token, next)).Succeeded) return false;
-        await ChangedAsync(user, "password.reset", EmailPurpose.PasswordChanged, ct);
+        await ChangedAsync(user, "password.reset", EmailPurpose.PasswordChanged, ct, rotateStamp: false);
         await tx.CommitAsync(ct);
         return true;
     }
@@ -182,7 +184,7 @@ public sealed class AccountCredentials(ApplicationDbContext db, UserManager<Appl
                 return false;
             }
             mail.Notify(user.Id, old, "email.previous", EmailPurpose.EmailChanged);
-            await ChangedAsync(user, "email.changed", EmailPurpose.EmailChanged, ct);
+            await ChangedAsync(user, "email.changed", EmailPurpose.EmailChanged, ct, rotateStamp: false);
         }
         else await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);

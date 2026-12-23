@@ -9,9 +9,6 @@ namespace Persistence.Identity;
 internal sealed class SingleUseAuthenticatorProvider(ApplicationDbContext db, IDataProtectionProvider protection)
     : AuthenticatorTokenProvider<ApplicationUser>
 {
-    private static readonly System.Diagnostics.Metrics.Counter<long> Replays =
-        new System.Diagnostics.Metrics.Meter("IdentityApi.Security").CreateCounter<long>("identity.security.totp.rejected_reuse");
-
     private sealed record Use(string Code, DateTimeOffset Until)
     {
         public override string ToString() => nameof(Use);
@@ -38,7 +35,7 @@ internal sealed class SingleUseAuthenticatorProvider(ApplicationDbContext db, ID
         uses.RemoveAll(u => u.Until <= now);
         if (uses.Any(u => u.Code == token))
         {
-            Replays.Add(1);
+            SecurityMetrics.Replays.Add(1);
             return false;
         }
         // Identity accepts five 30s steps. Allow another 30s for inter-node clock differences.

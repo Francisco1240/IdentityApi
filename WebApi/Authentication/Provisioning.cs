@@ -18,8 +18,8 @@ public static class Provisioning
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         foreach (var entry in config.GetSection("Resources").GetChildren())
         {
-            if (entry.Key.StartsWith("identity.", StringComparison.OrdinalIgnoreCase) || entry.Key.Any(char.IsWhiteSpace) ||
-                entry.Key is "openid" or "email" or "profile" or "offline_access" ||
+            if (IdentityServer.IsReservedScope(entry.Key) || entry.Key.Any(char.IsWhiteSpace) ||
+                IdentityServer.IsProtocolScope(entry.Key) ||
                 string.IsNullOrWhiteSpace(entry.Value) || entry.Value == IdentityServer.Audience)
                 throw new InvalidOperationException("Invalid API scope.");
             var scope = new OpenIddictScopeDescriptor { Name = entry.Key, Resources = { entry.Value } };
@@ -72,7 +72,7 @@ public static class Provisioning
                     app.Permissions.Add(Permissions.Prefixes.Scope + scope);
                     continue;
                 }
-                if (admin || scope.StartsWith("identity.", StringComparison.OrdinalIgnoreCase) || config["Resources:" + scope] is null)
+                if (admin || IdentityServer.IsReservedScope(scope) || config["Resources:" + scope] is null)
                     throw new InvalidOperationException("Unregistered scope.");
                 resources.Add(config["Resources:" + scope]!);
                 app.Permissions.Add(Permissions.Prefixes.Scope + scope);
@@ -111,7 +111,7 @@ public static class Provisioning
         await db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(600, 1)", ct);
         var user = await db.Users.FromSql($"""SELECT * FROM "AspNetUsers" WHERE "Id" = {id} FOR UPDATE""")
             .SingleAsync(ct);
-        if (!AccountEligibility.CanSignIn(user) || !user.TwoFactorEnabled ||
+        if (!AccountEligibility.CanAdminister(user) ||
             string.IsNullOrEmpty(await users.GetAuthenticatorKeyAsync(user)))
             throw new InvalidOperationException("An active MFA account is required.");
         if (await db.UserRoles.AnyAsync(m => m.RoleId == ProtectedRoles.Root, ct))

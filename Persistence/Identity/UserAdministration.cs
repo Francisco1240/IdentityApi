@@ -26,12 +26,12 @@ internal sealed class UserAdministration(ApplicationDbContext db, Administration
     }
 
     public Task<Result<PagedResult<UserSummary>>> GetUsersAsync(int page, int pageSize, CancellationToken token) =>
-        ExecuteAsync(guard, "users", null, null, async () => Result.Success(await Summaries(users.Users).PageAsync(page, pageSize, token)),
+        ExecuteAsync(guard, AdminOperation.ListUsers, null, null, async _ => Result.Success(await Summaries(users.Users).PageAsync(page, pageSize, token)),
             Result.Failure<PagedResult<UserSummary>>, token);
 
     public Task<Result<PagedResult<UserSummary>>> GetUsersByRoleAsync(Guid roleId, int page, int pageSize,
         CancellationToken token) =>
-        ExecuteAsync(guard, "members", null, roleId, async () =>
+        ExecuteAsync(guard, AdminOperation.Members, null, roleId, async _ =>
         {
             if (!await db.Roles.AnyAsync(r => r.Id == roleId, token))
                 return Result.Failure<PagedResult<UserSummary>>(AdministrationErrors.RoleMissing);
@@ -41,7 +41,7 @@ internal sealed class UserAdministration(ApplicationDbContext db, Administration
         }, Result.Failure<PagedResult<UserSummary>>, token);
 
     public Task<Result<UserDetails>> GetUserByIdAsync(Guid userId, CancellationToken token) =>
-        ExecuteAsync(guard, "users", userId, null, async () =>
+        ExecuteAsync(guard, AdminOperation.UserDetails, userId, null, async _ =>
         {
             var user = await Summaries(users.Users.Where(u => u.Id == userId)).SingleOrDefaultAsync(token);
             if (user is null)
@@ -58,16 +58,15 @@ internal sealed class UserAdministration(ApplicationDbContext db, Administration
     {
         var action = operation switch
         {
-            AccountOperation.Suspend => "suspend",
-            AccountOperation.Reactivate => "reactivate",
-            AccountOperation.Unlock => "unlock",
-            AccountOperation.RevokeSessions => "revoke.sessions",
-            _ => throw new ArgumentOutOfRangeException(nameof(operation))
+            AccountOperation.Suspend => AdminOperation.Suspend,
+            AccountOperation.Reactivate => AdminOperation.Reactivate,
+            AccountOperation.Unlock => AdminOperation.Unlock,
+            AccountOperation.RevokeSessions => AdminOperation.RevokeSessions,
+            _ => AdminOperation.Unknown
         };
-        return ExecuteAsync(guard, action, userId, null, async () =>
+        return ExecuteAsync(guard, action, userId, null, async state =>
         {
-            // The guard already locked and refreshed this row.
-            var user = await db.Users.FindAsync([userId], token);
+            var user = state.Account;
             if (user is null) return Result.Failure(AdministrationErrors.UserMissing);
             if (!AccountEligibility.Activated(user)) return Result.Failure(AdministrationErrors.InactiveUser);
             if (operation == AccountOperation.Unlock)
@@ -83,7 +82,7 @@ internal sealed class UserAdministration(ApplicationDbContext db, Administration
                 if (suspend == user.SuspendedAtUtc.HasValue) return Result.Success();
                 user.SuspendedAtUtc = suspend ? clock.GetUtcNow() : null;
             }
-            await revocations.RevokeAllAsync(user, action, token);
+            await revocations.RevokeAllAsync(user, AdministrationGuard.Policy(action).Audit!, token);
             return Result.Success();
         }, Result.Failure, token);
     }
@@ -95,35 +94,26 @@ internal sealed class UserAdministration(ApplicationDbContext db, Administration
         ChangeMembershipAsync(userId, roleId, assign: false, token);
 
     private Task<Result> ChangeMembershipAsync(Guid userId, Guid roleId, bool assign, CancellationToken token) =>
-        ExecuteAsync(guard, assign ? "assign" : "revoke", userId, roleId, async () =>
+        ExecuteAsync(guard, assign ? AdminOperation.Assign : AdminOperation.Revoke, userId, roleId, async state =>
         {
             if (db.ChangeTracker.HasChanges())
                 return Result.Failure(Error.Conflict);
 
-            await using var transaction = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(token) : null;
-            // Identity resolves membership by name. Pin that mapping before locking the user.
-            var role = await db.Roles.FromSql($"""SELECT * FROM "AspNetRoles" WHERE "Id" = {roleId} FOR SHARE""")
-                .AsNoTracking().SingleOrDefaultAsync(token);
-            if (role is null)
-                return Result.Failure(AdministrationErrors.RoleMissing);
+            var role = state.Role!;
             if (string.IsNullOrWhiteSpace(role.Name) || users.NormalizeName(role.Name) != role.NormalizedName)
                 return Result.Failure(AdministrationErrors.Failed);
 
-            if (db.Users.Local.FindEntry(userId) is { } tracked)
-                tracked.State = EntityState.Detached;
-            DetachMembership(userId, roleId);
-            var user = await db.Users.FromSql($"""SELECT * FROM "AspNetUsers" WHERE "Id" = {userId} FOR UPDATE""")
-                .SingleOrDefaultAsync(token);
+            var user = state.Account;
             if (user is null)
                 return Result.Failure(AdministrationErrors.UserMissing);
 
+            DetachMembership(userId, roleId);
             try
             {
                 if (assign && !AccountEligibility.Active(user))
                     return Result.Failure(AdministrationErrors.InactiveUser);
 
-                var member = await db.UserRoles.AnyAsync(m => m.UserId == userId && m.RoleId == roleId, token);
-                if (member == assign)
+                if (state.WasMember == assign)
                     return Result.Success();
 
                 token.ThrowIfCancellationRequested();
@@ -133,7 +123,7 @@ internal sealed class UserAdministration(ApplicationDbContext db, Administration
                 if (!result.Succeeded)
                     return Result.Failure(Failure(result));
 
-                if (transaction is not null) await transaction.CommitAsync(token);
+                await revocations.RevokeAllAsync(user, "membership", token);
                 return Result.Success();
             }
             finally

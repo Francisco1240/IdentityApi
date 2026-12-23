@@ -9,6 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="WebApi.IntegrationTests" />
     <PackageReference Include="OpenIddict.Server.AspNetCore" Version="7.10.1" />
     <PackageReference Include="OpenIddict.Validation.AspNetCore" Version="7.10.1" />
     <PackageReference Include="OpenIddict.Validation.ServerIntegration" Version="7.10.1" />

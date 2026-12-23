@@ -109,7 +109,8 @@ public sealed class ConfirmationEmailPolicyTests
         using var host = BuildHost(key);
         var error = await Assert.ThrowsAsync<OptionsValidationException>(() =>
             host.StartAsync(TestContext.Current.CancellationToken));
-        Assert.Contains("RecipientHashKey", error.Message);
+        Assert.Equal(typeof(ConfirmationEmailPolicyOptions), error.OptionsType);
+        Assert.Contains("RecipientHashKey", Assert.Single(error.Failures));
         if (key is not null)
             Assert.False(error.ToString().Contains(key, StringComparison.Ordinal));
     }
@@ -138,6 +139,9 @@ public sealed class ConfirmationEmailPolicyTests
     public async Task InvalidPolicy_PreventsStartup(string setting, string value)
     {
         using var host = BuildHost(Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)), setting, value);
-        await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync(TestContext.Current.CancellationToken));
+        var error = await Assert.ThrowsAsync<OptionsValidationException>(() =>
+            host.StartAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(typeof(ConfirmationEmailPolicyOptions), error.OptionsType);
+        Assert.Equal("Invalid confirmation email policy limits, intervals or retention.", Assert.Single(error.Failures));
     }
 }

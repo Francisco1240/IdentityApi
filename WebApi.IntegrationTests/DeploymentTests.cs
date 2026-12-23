@@ -1,3 +1,8 @@
+using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.Configuration;
+using Persistence.Identity;
+using WebApi.Authentication;
+using WebApi.Observability;
 using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -54,42 +59,80 @@ public sealed class DeploymentTests
             var first = Certificate("first");
             var next = Certificate("next");
             await using var factory = new ApiFactory(keysPath: directory.FullName);
-            WebApplicationFactory<Program> Start(string cert, string? old = null, string? hash = null,
-                string hosts = "localhost", int ageDays = 0) =>
+            Dictionary<string, string?> Settings(string cert, string? old = null)
+            {
+                var settings = new Dictionary<string, string?>
+                {
+                    ["AllowedHosts"] = "localhost",
+                    ["DataProtection:KeysPath"] = directory.FullName,
+                    ["DataProtection:InitializeEmptyRing"] = (cert == first).ToString(),
+                    ["PasswordCatalog:Path"] = path,
+                    ["PasswordCatalog:Sha256"] = pin,
+                    ["PasswordCatalog:PublishedAtUtc"] = DateTimeOffset.UtcNow.AddDays(-70).ToString("O"),
+                    ["DataProtection:Certificate:Path"] = cert,
+                    ["DataProtection:Certificate:Password"] = password
+                };
+                if (old != null)
+                {
+                    settings["DataProtection:PreviousCertificate:Path"] = old;
+                    settings["DataProtection:PreviousCertificate:Password"] = password;
+                }
+                return settings;
+            }
+
+            WebApplicationFactory<Program> Start(string cert, string? old = null) =>
                 factory.WithWebHostBuilder(b =>
                 {
-                    b.UseEnvironment("Production");
-                    b.UseSetting("AllowedHosts", hosts);
-                    b.UseSetting("DataProtection:InitializeEmptyRing", (cert == first).ToString());
-                    b.UseSetting("PasswordCatalog:Path", path);
-                    b.UseSetting("PasswordCatalog:Sha256", hash ?? pin);
-                    b.UseSetting("PasswordCatalog:PublishedAtUtc", DateTimeOffset.UtcNow.AddDays(-ageDays).ToString("O"));
-                    b.UseSetting("DataProtection:Certificate:Path", cert);
-                    b.UseSetting("DataProtection:Certificate:Password", password);
-                    if (old != null)
-                    {
-                        b.UseSetting("DataProtection:PreviousCertificate:Path", old);
-                        b.UseSetting("DataProtection:PreviousCertificate:Password", password);
-                    }
+                    b.UseEnvironment(Environments.Production);
+                    foreach (var pair in Settings(cert, old)) b.UseSetting(pair.Key, pair.Value);
                 });
+
+            // Program sanitizes startup failures. A disposed test host does not identify the rejected setting.
+            async Task Validate(string cert, string? setting = null, string? value = null)
+            {
+                var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { EnvironmentName = Environments.Production });
+                builder.Configuration.Sources.Clear();
+                builder.Configuration.AddInMemoryCollection(Settings(cert));
+                if (setting != null) builder.Configuration[setting] = value;
+                builder.Services.AddSingleton<CompromisedPasswords>();
+                builder.Services.AddSingleton(TimeProvider.System);
+                var metrics = new DeploymentMetrics();
+                builder.ConfigureProtection(false, metrics);
+                await using var app = builder.Build();
+                app.CheckDeployment(metrics);
+            }
             static IDataProtector Protector(WebApplicationFactory<Program> app) =>
                 app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("rotation");
-            await using var invalid = Start(first, hash: "invalid");
-            Assert.ThrowsAny<InvalidOperationException>(() => invalid.Services);
-            await using var stale = Start(first, ageDays: 91);
-            Assert.ThrowsAny<InvalidOperationException>(() => stale.Services);
-            await using var future = Start(first, ageDays: -1);
-            Assert.ThrowsAny<InvalidOperationException>(() => future.Services);
-            await using var wildcard = Start(first, hosts: "*");
-            Assert.Throws<InvalidOperationException>(() => wildcard.Services);
+
+            await Validate(first);
+            var invalid = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                Validate(first, "PasswordCatalog:Sha256", "invalid"));
+            Assert.Equal("Invalid password catalog.", invalid.Message);
+            foreach (var days in new[] { -91, 1 })
+            {
+                var age = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    Validate(first, "PasswordCatalog:PublishedAtUtc", DateTimeOffset.UtcNow.AddDays(days).ToString("O")));
+                Assert.Equal("A current password catalog is required.", age.Message);
+            }
+            var wildcard = await Assert.ThrowsAsync<InvalidOperationException>(() => Validate(first, "AllowedHosts", "*"));
+            Assert.Contains("Explicit hosts", wildcard.Message);
+            var empty = await Assert.ThrowsAsync<InvalidOperationException>(() => Validate(next));
+            Assert.Equal("Missing production key ring.", empty.Message);
+
             string value;
             await using (var host = Start(first))
                 value = Protector(host).Protect("durable");
             Assert.Contains("encryptedSecret", File.ReadAllText(Assert.Single(directory.GetFiles("key-*.xml")).FullName));
-            await using var unreadable = Start(next);
-            Assert.ThrowsAny<InvalidOperationException>(() => unreadable.Services);
+            // Same protected ring and catalog. Only the wrapping certificate changes.
+            await Validate(first);
+            await Assert.ThrowsAsync<CryptographicException>(() => Validate(next));
             await using var rotated = Start(next, first);
             Assert.Equal("durable", Protector(rotated).Unprotect(value));
+            using var measurements = new ActivationMeasurements(rotated.Services);
+            measurements.ObserveDeployment();
+            Assert.InRange(measurements.Security("password_catalog.age"), 70 * 86400, 71 * 86400);
+            foreach (var slot in new[] { "Wrapping", "PreviousWrapping" })
+                Assert.InRange(measurements.Security("certificate.remaining", "slot=" + slot), 1, 86400);
         }
         finally { directory.Delete(true); }
     }

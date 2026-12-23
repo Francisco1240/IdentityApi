@@ -50,6 +50,7 @@ namespace Persistence
             services.AddScoped<RecipientKeyGenerator>();
             services.AddScoped<SecurityMail>();
             services.AddScoped<AccountCredentials>();
+            services.AddScoped<IMfaService, MfaService>();
             services.AddScoped<IAccountSessions, AccountSessions>();
             services.AddScoped<ConfirmationEmailAttemptLimiter>();
             services.AddScoped<IConfirmationEmailAdmission, ConfirmationEmailAdmission>();
@@ -65,7 +66,7 @@ namespace Persistence
                 {
                     options.Tokens.PasswordResetTokenProvider = AccountTokenProvider.NameId;
                     options.Tokens.ChangeEmailTokenProvider = AccountTokenProvider.NameId;
-                    options.Password.RequiredLength = 15;
+                    options.Password.RequiredLength = Application.Users.PasswordPolicy.MinimumScalars;
                     options.Password.RequiredUniqueChars = 0;
                     options.Password.RequireDigit = false;
                     options.Password.RequireLowercase = false;

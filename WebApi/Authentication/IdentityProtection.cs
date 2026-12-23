@@ -22,8 +22,7 @@ internal static class IdentityProtection
     {
         var limiter = PartitionedRateLimiter.Create<HttpContext, string>(http =>
         {
-            var ip = http.Connection.RemoteIpAddress;
-            if (ip?.IsIPv4MappedToIPv6 == true) ip = ip.MapToIPv4();
+            var ip = RateLimitingConfiguration.ClientIp(http);
             var category = http.Request.Path switch
             {
                 var path when path.StartsWithSegments("/account/forgot-password") && HttpMethods.IsPost(http.Request.Method) => "Recovery",

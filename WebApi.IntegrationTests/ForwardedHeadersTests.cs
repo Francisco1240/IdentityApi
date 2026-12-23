@@ -33,7 +33,9 @@ public sealed class ForwardedHeadersTests
         builder.Configuration["ForwardedHeaders:" + key] = value;
         builder.Services.AddTrustedForwarding();
         using var host = builder.Build();
-        await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync(Token));
+        var error = await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync(Token));
+        Assert.Equal(typeof(TrustedForwardingOptions), error.OptionsType);
+        Assert.Equal("Invalid forwarded header trust settings.", Assert.Single(error.Failures));
     }
 
     [Fact]
@@ -44,7 +46,8 @@ public sealed class ForwardedHeadersTests
         builder.Services.AddTrustedForwarding();
         using var host = builder.Build();
         var error = await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync(Token));
-        Assert.Contains("ASPNETCORE_FORWARDEDHEADERS_ENABLED", error.Message);
+        Assert.Equal(typeof(TrustedForwardingOptions), error.OptionsType);
+        Assert.Contains("ASPNETCORE_FORWARDEDHEADERS_ENABLED", Assert.Single(error.Failures));
     }
 
     private static WebApplicationFactory<Program> Trusted(ApiFactory factory, int limit = 1) =>

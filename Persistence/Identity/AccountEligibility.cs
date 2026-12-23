@@ -8,6 +8,8 @@ public static class AccountEligibility
 
     public static bool Active(ApplicationUser user) => Activated(user) && user.SuspendedAtUtc is null;
 
+    public static bool CanAdminister(ApplicationUser user) => user.TwoFactorEnabled && CanSignIn(user);
+
     public static bool CanSignIn(ApplicationUser user) =>
         Active(user) && !(user.LockoutEnabled && user.LockoutEnd > DateTimeOffset.UtcNow);
 }

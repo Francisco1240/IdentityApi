@@ -170,7 +170,9 @@ public sealed class RateLimitingTests
         builder.Configuration[$"RateLimiting:{option}"] = value;
         builder.Services.AddUserRateLimiting();
         using var host = builder.Build();
-        await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync(Cancellation));
+        var error = await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync(Cancellation));
+        Assert.Equal(typeof(UserRequestLimits), error.OptionsType);
+        Assert.Equal("Invalid user request limits.", Assert.Single(error.Failures));
     }
 
     private sealed class HeldRegistration : IUserRegistrationService

@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using Application.Abstractions.Email;
 using Persistence.Email;
 using Microsoft.AspNetCore.Identity;
@@ -11,6 +12,27 @@ public sealed class SessionRevocationService(ApplicationDbContext db, UserManage
     IOpenIddictAuthorizationManager grants, IOpenIddictTokenManager tokens, SecurityMail mail)
 {
     public const string SessionClaim = "identity_session";
+
+    public async Task<ApplicationUser?> CurrentAsync(ClaimsPrincipal principal, bool forLogout = false, CancellationToken ct = default)
+    {
+        if (principal.Identity?.IsAuthenticated != true || !Guid.TryParse(users.GetUserId(principal), out var id) ||
+            !Guid.TryParse(principal.FindFirstValue(SessionClaim), out var sid)) return null;
+        // Evaluate expiry after acquiring the row lock, not at transaction start.
+        var now = DateTimeOffset.UtcNow;
+        var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == id &&
+            db.Set<UserSession>().Any(s => s.Id == sid && s.UserId == id && s.RevokedAtUtc == null &&
+                s.ExpiresAtUtc > now), ct);
+        return user != null && !string.IsNullOrEmpty(user.SecurityStamp) &&
+            (forLogout ? AccountEligibility.Active(user) : AccountEligibility.CanSignIn(user)) &&
+            user.SecurityStamp == principal.FindFirstValue(users.Options.ClaimsIdentity.SecurityStampClaimType) ? user : null;
+    }
+
+    public async Task<ApplicationUser?> LockCurrentAsync(ClaimsPrincipal principal, CancellationToken ct, bool forLogout = false)
+    {
+        if (!Guid.TryParse(users.GetUserId(principal), out var id)) return null;
+        var user = await LockAsync(id, ct);
+        return await CurrentAsync(principal, forLogout, ct) is null ? null : user;
+    }
 
     // All credential writes and authorization decisions acquire the user row first.
     public async Task<ApplicationUser?> LockAsync(Guid id, CancellationToken ct)

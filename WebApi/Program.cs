@@ -1,3 +1,4 @@
+using Application.Users;
 using WebApi.BackgroundServices;
 using Application;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
@@ -29,7 +30,8 @@ try
     var oauth = builder.Configuration.GetSection("OAuth");
     var maintenance = builder.Configuration.GetValue<bool>("Maintenance");
     var enabled = !maintenance && oauth.GetValue<bool>("Enabled");
-    if (enabled) builder.Services.AddIdentityServer(oauth, builder.Environment.IsDevelopment());
+    var deployment = new DeploymentMetrics();
+    if (enabled) builder.Services.AddIdentityServer(oauth, builder.Environment.IsDevelopment(), deployment);
     else builder.Services.Configure<MvcOptions>(o => o.Conventions.Add(new HideIdentityServer()));
     builder.Services.AddConfirmationEmail(builder.Configuration, builder.Environment);
     builder.Services.AddTrustedForwarding();
@@ -41,7 +43,7 @@ try
         builder.Services.AddHostedService<ConfirmationEmailWorker>();
         builder.Services.AddHostedService<ConfirmationEmailCleanupWorker>();
     }
-    builder.ConfigureProtection(maintenance);
+    builder.ConfigureProtection(maintenance, deployment);
 
     builder.Services.AddHealthChecks()
         .AddDbContextCheck<ApplicationDbContext>(
@@ -100,7 +102,7 @@ try
                 ["password"] = new OpenApiSchema
                 {
                     Type = JsonSchemaType.String, Format = "password", WriteOnly = true,
-                    MinLength = 15, MaxLength = 128,
+                    MinLength = PasswordPolicy.MinimumScalars, MaxLength = PasswordPolicy.MaximumScalars,
                     Description = "Unicode characters, including spaces. Whitespace is preserved."
                 },
                 ["code"] = new OpenApiSchema
@@ -119,7 +121,7 @@ try
     });
 
     await using var app = builder.Build();
-    app.CheckDeployment();
+    app.CheckDeployment(deployment);
     if (operation != null)
     {
         if (!enabled) return 1;

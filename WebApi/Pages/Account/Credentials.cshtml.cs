@@ -1,3 +1,5 @@
+using Application.Abstractions.Identity;
+using Microsoft.Extensions.Options;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
@@ -9,7 +11,7 @@ using WebApi.Email;
 namespace WebApi.Pages.Account;
 
 public sealed class CredentialsModel(ApplicationDbContext db, SessionAccess sessions, AccountCredentials credentials,
-    IConfiguration configuration) : PageModel
+    IOptions<ReauthenticationOptions> reauthentication) : PageModel
 {
     public string Operation => Request.Path.Value!.TrimEnd('/').Split('/')[^1].ToLowerInvariant();
     public bool Done { get; private set; }
@@ -54,7 +56,7 @@ public sealed class CredentialsModel(ApplicationDbContext db, SessionAccess sess
                         Failed = true;
                         return Page();
                     }
-                    validUntil = DateTimeOffset.UtcNow.AddMinutes(configuration.GetValue("OAuth:ReauthenticationMinutes", 5));
+                    validUntil = DateTimeOffset.UtcNow.Add(reauthentication.Value.Lifetime);
                     if (Operation == "change-password")
                     {
                         if (next == null || !await credentials.ChangePasswordAsync(user, password!, next, ct))

@@ -10,6 +10,7 @@ public static class ConfirmationEmailMetrics
     private static readonly Counter<long> Scheduling = Meter.CreateCounter<long>("identity.activation.scheduling");
     internal static readonly Counter<long> Jobs = Meter.CreateCounter<long>("identity.activation.jobs");
     internal static readonly Histogram<double> Processing = Meter.CreateHistogram<double>("identity.activation.processing", "s");
+    internal static readonly Counter<long> PreparationFailures = Meter.CreateCounter<long>("identity.activation.preparation.failures");
     private static readonly Counter<long> Attempts = Meter.CreateCounter<long>("identity.activation.attempts");
     private static readonly Counter<long> Retries = Meter.CreateCounter<long>("identity.activation.retries");
     private static readonly Gauge<long> Notices = Meter.CreateGauge<long>("identity.activation.queue.pending_notices");

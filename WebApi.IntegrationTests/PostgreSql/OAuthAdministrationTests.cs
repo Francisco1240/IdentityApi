@@ -1,43 +1,27 @@
-using System.Buffers.Binary;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
-using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using Application.Abstractions.Email;
+using Application.Abstractions.Identity;
 using Application.Administration;
-using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Authentication.Cookies;
-using Microsoft.Extensions.Options;
-using OpenIddict.Abstractions;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using OpenIddict.Abstractions;
 using Persistence;
+using Persistence.Email;
 using Persistence.Identity;
 using WebApi.Authentication;
 
 namespace WebApi.IntegrationTests.PostgreSql;
 
-public sealed partial class OAuthTests
+[Collection("PostgreSql"), Trait("Category", "PostgreSql")]
+public sealed class OAuthAdministrationTests(PostgreSqlFixture fixture) : OAuthTest(fixture)
 {
-    // Simulate a separate authenticator. The server uses Identity's native provider.
-    private static string AuthenticatorCode(string key, int offset = 0)
-    {
-        var bytes = new List<byte>();
-        int bits = 0, buffer = 0;
-        foreach (var c in key.ToUpperInvariant())
-        {
-            buffer = (buffer << 5) | "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".IndexOf(c);
-            bits += 5;
-            if (bits >= 8) bytes.Add((byte)(buffer >> (bits -= 8)));
-        }
-        Span<byte> counter = stackalloc byte[8];
-        BinaryPrimitives.WriteInt64BigEndian(counter, DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30 + offset);
-        var mac = HMACSHA1.HashData(bytes.ToArray(), counter);
-        var value = BinaryPrimitives.ReadUInt32BigEndian(mac.AsSpan(mac[^1] & 15)) & 0x7fffffff;
-        return (value % 1000000).ToString("D6");
-    }
-
     [Fact]
     public Task MfaRoot_Administration_ConcurrencyPreconditions_AuditAndLogout() => WithServerAsync(async (host, client) =>
     {
@@ -45,7 +29,11 @@ public sealed partial class OAuthTests
         var root = await AdministrationTests.CreateActiveAsync(setup.ServiceProvider, Email);
         var other = await AdministrationTests.CreateActiveAsync(setup.ServiceProvider, "member@example.test");
         using (var attempt = host.Services.CreateScope())
-            await Assert.ThrowsAsync<InvalidOperationException>(() => Provisioning.RootAsync(attempt.ServiceProvider, root, Token));
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                Provisioning.RootAsync(attempt.ServiceProvider, root, Token));
+            Assert.Equal("An active MFA account is required.", error.Message);
+        }
 
         Assert.Equal(HttpStatusCode.Redirect, (await Login(client)).StatusCode);
         var page = await client.GetAsync("/account/mfa", Token);
@@ -206,4 +194,64 @@ public sealed partial class OAuthTests
         var revoked = root.UserId == a ? second : first;
         Assert.Equal(HttpStatusCode.Unauthorized, (await revoked.GetAsync("/api/admin/roles", Token)).StatusCode);
     }, readLimit: 1);
+
+    [Fact]
+    public Task Suspension_RacesRefresh_AndNoticesSurviveSaturationAndReactivation() =>
+        WithServerAsync(async (host, client) =>
+        {
+            using var setup = host.Services.CreateScope();
+            var services = setup.ServiceProvider;
+            var root = await AdministrationTests.CreateActiveAsync(services, Email);
+            var key = await EnableAsync(services, root);
+            await Provisioning.RootAsync(services, root, Token);
+            await LoginMfa(client, key);
+            var code = await Code(client, "admin",
+                "openid identity.users.suspend identity.users.unlock identity.users.sessions.revoke");
+            code["client_secret"] = secret;
+            var payload = await Json(await Post(client, "/connect/token", code));
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", payload.GetProperty("access_token").GetString());
+            const string target = "account@example.test";
+            var id = await AdministrationTests.CreateActiveAsync(services, target);
+            using var other = host.CreateClient(new WebApplicationFactoryClientOptions
+                { BaseAddress = new Uri("https://localhost"), AllowAutoRedirect = false });
+            await Login(other, target);
+            var refresh = await Json(await Post(other, "/connect/token", await Code(other, "portal", Personal)));
+            var db = services.GetRequiredService<ApplicationDbContext>();
+            Assert.True((await services.GetRequiredService<IUserRegistrationService>().RegisterAsync("queued@example.test", Token)).IsSuccess);
+            var path = $"/api/admin/users/{id}";
+            Assert.Equal(HttpStatusCode.Forbidden,
+                (await client.PutAsync($"/api/admin/users/{root}/suspension", null, Token)).StatusCode);
+            var race = await Task.WhenAll(client.PutAsync(path + "/suspension", null, Token), Refresh(other, refresh));
+            Assert.Equal(HttpStatusCode.NoContent, race[0].StatusCode);
+            if (race[1].IsSuccessStatusCode)
+                Assert.False((await Refresh(other, await Json(race[1]))).IsSuccessStatusCode);
+            else Assert.Equal(HttpStatusCode.BadRequest, race[1].StatusCode);
+            Assert.False(await db.Database.SqlQuery<bool>($"""
+                SELECT EXISTS (SELECT FROM "OpenIddictTokens" WHERE "Subject" = {id.ToString()} AND "Status" = 'valid') AS "Value"
+                """).SingleAsync(Token));
+            Assert.Equal(HttpStatusCode.Redirect, (await other.GetAsync("/account", Token)).StatusCode);
+            var notices = db.Set<SecurityAuditEvent>().Where(e => e.UserId == id && e.PendingNotification != null);
+            var mail = services.GetRequiredService<SecurityMail>();
+            await mail.PromoteAsync(Token);
+            Assert.Equal(1, await notices.CountAsync(Token));
+            await db.Users.Where(u => u.Id == id).ExecuteUpdateAsync(s => s
+                .SetProperty(x => x.LockoutEnd, DateTimeOffset.UtcNow.AddMinutes(5)).SetProperty(x => x.AccessFailedCount, 3), Token);
+            Assert.Equal(HttpStatusCode.NoContent, (await client.PostAsync(path + "/unlock", null, Token)).StatusCode);
+            var user = await db.Users.AsNoTracking().SingleAsync(u => u.Id == id, Token);
+            Assert.NotNull(user.SuspendedAtUtc);
+            Assert.Null(user.LockoutEnd);
+            Assert.Equal(0, user.AccessFailedCount);
+            Assert.Equal(HttpStatusCode.OK, (await Login(other, target)).StatusCode);
+            Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync(path + "/suspension", Token)).StatusCode);
+            Assert.False((await Refresh(other, refresh)).IsSuccessStatusCode);
+            Assert.Equal(HttpStatusCode.Redirect, (await Login(other, target)).StatusCode);
+            Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync(path + "/sessions", Token)).StatusCode);
+            Assert.Equal(HttpStatusCode.Redirect, (await other.GetAsync("/account", Token)).StatusCode);
+            Assert.Equal(3, await notices.CountAsync(Token));
+            await Deliver(host, EmailPurpose.Activation);
+            using var worker = host.Services.CreateScope();
+            await Task.WhenAll(mail.PromoteAsync(Token), worker.ServiceProvider.GetRequiredService<SecurityMail>().PromoteAsync(Token));
+            Assert.Equal(2, await notices.CountAsync(Token));
+            Assert.Empty(await Deliver(host, EmailPurpose.AccountSuspended));
+        }, capacity: 1);
 }

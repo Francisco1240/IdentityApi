@@ -1,7 +1,9 @@
+using Microsoft.Extensions.DependencyInjection;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using Persistence.Email;
+using Persistence.Identity;
 
 namespace WebApi.IntegrationTests;
 
@@ -11,11 +13,13 @@ internal sealed class ActivationMeasurements : IDisposable
     private readonly Activity activity = new Activity("activation-test").Start();
     private readonly ConcurrentQueue<(string Name, double Value, string[] Tags)> values = new();
 
-    public ActivationMeasurements()
+    public ActivationMeasurements(IServiceProvider? host = null)
     {
+        var local = host?.GetRequiredService<IMeterFactory>().Create(SecurityMetrics.MeterName);
         listener.InstrumentPublished = (instrument, source) =>
         {
-            if (instrument.Meter.Name == ConfirmationEmailMetrics.MeterName)
+            if (local != null ? instrument.Meter == local :
+                !instrument.IsObservable && instrument.Meter.Name is ConfirmationEmailMetrics.MeterName or SecurityMetrics.MeterName)
                 source.EnableMeasurementEvents(instrument);
         };
         listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) => Capture(instrument, value, tags));
@@ -42,6 +46,11 @@ internal sealed class ActivationMeasurements : IDisposable
 
     public double Gauge(string name) =>
         values.Single(v => v.Name == "identity.activation.queue." + name && v.Tags.Length == 0).Value;
+
+    public double Security(string name, params string[] tags) =>
+        values.Single(v => v.Name == "identity.security." + name && v.Tags.SequenceEqual(tags)).Value;
+
+    public void ObserveDeployment() => listener.RecordObservableInstruments();
 
     public void Dispose()
     {

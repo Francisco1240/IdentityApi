@@ -1,3 +1,4 @@
+using Application.Users;
 using System.Text;
 using Microsoft.AspNetCore.Identity;
 
@@ -15,10 +16,10 @@ internal sealed class PasswordPolicyValidator(CompromisedPasswords catalog) : IP
         {
             _ when length < manager.Options.Password.RequiredLength =>
                 IdentityResult.Failed(manager.ErrorDescriber.PasswordTooShort(manager.Options.Password.RequiredLength)),
-            > 128 => IdentityResult.Failed(new IdentityError
+            > PasswordPolicy.MaximumScalars => IdentityResult.Failed(new IdentityError
             {
                 Code = "PasswordTooLong",
-                Description = "Passwords must be no longer than 128 Unicode characters."
+                Description = $"Passwords must be no longer than {PasswordPolicy.MaximumScalars} Unicode characters."
             }),
             _ when catalog.Contains(password!) => IdentityResult.Failed(new IdentityError
             {

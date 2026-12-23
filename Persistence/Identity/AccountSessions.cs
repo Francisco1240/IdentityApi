@@ -31,10 +31,10 @@ internal sealed class AccountSessions(ApplicationDbContext db, SessionRevocation
         return Result.Success<IReadOnlyList<SessionSummary>>(await db.Database.SqlQuery<SessionSummary>($"""
             SELECT s."Id", s."AuthenticatedAtUtc", s."ExpiresAtUtc", s."AuthenticationMethod"
             FROM "UserSessions" s WHERE s."UserId" = {id} AND s."RevokedAtUtc" IS NULL
-            AND (s."ExpiresAtUtc" > statement_timestamp() OR EXISTS (
-                SELECT FROM "OpenIddictAuthorizations" a JOIN "OpenIddictTokens" t ON t."AuthorizationId" = a."Id"
+            AND (s."ExpiresAtUtc" > statement_timestamp() OR replace(s."Id"::text, '-', '') IN (
+                SELECT a."Properties"::jsonb ->> 'identity_session'
+                FROM "OpenIddictAuthorizations" a JOIN "OpenIddictTokens" t ON t."AuthorizationId" = a."Id"
                 WHERE a."Subject" = {id.ToString()} AND a."Status" = 'valid'
-                AND a."Properties"::jsonb ->> 'identity_session' = replace(s."Id"::text, '-', '')
                 AND t."Status" = 'valid' AND t."ExpirationDate" > statement_timestamp()))
             ORDER BY s."AuthenticatedAtUtc" DESC, s."Id" LIMIT 50 OFFSET {(page - 1) * 50}
             """).ToListAsync(ct));
@@ -44,7 +44,7 @@ internal sealed class AccountSessions(ApplicationDbContext db, SessionRevocation
     {
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         if (actor?.UserId is not Guid id || await sessions.LockAsync(id, ct) is not { } user ||
-            !AccountEligibility.CanSignIn(user) || !await sessions.ValidTokenAsync(id, actor.GrantId, actor.TokenId, ct))
+            !AccountEligibility.Active(user) || !await sessions.ValidTokenAsync(id, actor.GrantId, actor.TokenId, ct))
             return Result.Failure(Error.Forbidden);
         if (sessionId.HasValue)
             await sessions.RevokeAsync(id, sessionId.Value, ct);

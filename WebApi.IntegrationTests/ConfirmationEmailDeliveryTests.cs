@@ -39,7 +39,7 @@ public sealed class ConfirmationEmailDeliveryTests
     }
 
     [Fact]
-    public async Task UnavailableStore_ReturnsOnlyDeliveryFailure()
+    public async Task DisposedStore_ReturnsSanitizedPermanentFailure()
     {
         await using var factory = new ApiFactory();
         using var scope = factory.Services.CreateScope();
@@ -49,6 +49,6 @@ public sealed class ConfirmationEmailDeliveryTests
 
         var result = await delivery.SendReservedAsync(Guid.NewGuid(), Guid.NewGuid(), TestContext.Current.CancellationToken);
 
-        Assert.Equal(ConfirmationEmailDeliveryOutcome.TransientFailure, result);
+        Assert.Equal(ConfirmationEmailDeliveryOutcome.PermanentFailure, result);
     }
 }

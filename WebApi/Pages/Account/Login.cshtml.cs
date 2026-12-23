@@ -1,3 +1,4 @@
+using Application.Users;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Identity;
 using Persistence;
@@ -43,7 +44,7 @@ public sealed class LoginModel(SignInManager<ApplicationUser> signIn, UserManage
                 ? await users.FindByEmailAsync(email.Trim()) : null;
             if (user != null) user = await sessions.LockAsync(user.Id, ct);
             if (user is null || !AccountEligibility.CanSignIn(user) || user.NormalizedEmail != users.NormalizeEmail(email!.Trim()) ||
-                password is not { Length: > 0 and <= 256 })
+                password is not { Length: > 0 and <= PasswordPolicy.MaximumInputLength })
             {
                 credentials.RejectPassword(password);
             }

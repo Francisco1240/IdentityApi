@@ -54,14 +54,25 @@ public sealed class ConfirmationEmailPreparationTests(PostgreSqlFixture fixture)
             var db = worker.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             await db.Database.OpenConnectionAsync(Token);
             await db.Database.ExecuteSqlRawAsync("SET lock_timeout = '250ms'", Token);
+            using var measurements = new ActivationMeasurements();
             var processor = worker.ServiceProvider.GetRequiredService<ConfirmationEmailJobProcessor>();
             Assert.True(await processor.ProcessNextAsync(Lease, stop.Token));
             if (scenario == PreparationCase.Exhaust)
                 await blocker.RollbackAsync(Token);
 
+            var failures = scenario switch { PreparationCase.Stop => 0, PreparationCase.Exhaust => 2, _ => 1 };
+            var category = scenario switch
+            {
+                PreparationCase.Deadline => "timeout",
+                PreparationCase.Permanent => "permanent",
+                _ => "transient"
+            };
+            Assert.Equal(failures, measurements.Sum("preparation.failures"));
+            Assert.Equal(failures, measurements.Sum("preparation.failures", "category=" + category));
             Assert.Equal(reads, probe.Reads);
             Assert.Equal(1, clock.Budgets);
             Assert.Equal(scenario == PreparationCase.Permanent ? "22012" : "55P03", probe.FirstError);
+            var expectedFailure = scenario == PreparationCase.Permanent ? "PermanentFailure" : "TransientFailure";
             var sends = scenario == PreparationCase.Recover ? 1 : 0;
             Assert.Equal(sends, Sender(worker).Messages.Count);
             Assert.Empty(db.ChangeTracker.Entries());
@@ -69,7 +80,7 @@ public sealed class ConfirmationEmailPreparationTests(PostgreSqlFixture fixture)
                 SELECT ("Status" = {status} AND "AttemptCount" = {sends}
                     AND ("CompletedAtUtc" IS NOT NULL) = ({status} IN (2, 3))
                     AND ("LockId" IS NOT NULL) = ({status} = 1)
-                    AND ({status} <> 3 OR "FailureCode" = 'TransientFailure')
+                    AND ({status} <> 3 OR "FailureCode" = {expectedFailure})
                     AND (SELECT count(*) FROM "ConfirmationEmailAttempts" a WHERE a."JobId" = j."Id") = {sends})
                     AS "Value" FROM "ConfirmationEmailJobs" j WHERE "UserId" = {id}
                 """).SingleAsync(Token));

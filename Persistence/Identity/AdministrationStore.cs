@@ -25,14 +25,14 @@ internal static class AdministrationStore
     };
 
     // Do not replay writes on an ambiguous commit. Only expose stable application errors.
-    internal static async Task<T> ExecuteAsync<T>(AdministrationGuard guard, string action, Guid? user, Guid? role,
-        Func<Task<T>> operation, Func<Error, T> failure,
+    internal static async Task<T> ExecuteAsync<T>(AdministrationGuard guard, AdminOperation operation, Guid? user, Guid? role,
+        Func<AdministrationState, Task<T>> execute, Func<Error, T> failure,
         CancellationToken token) where T : Result
     {
         token.ThrowIfCancellationRequested();
         try
         {
-            return await guard.RunAsync(action, user, role, operation, failure, token);
+            return await guard.RunAsync(operation, user, role, execute, failure, token);
         }
         catch (Exception ex) when (ex is DbUpdateException or NpgsqlException || PostgreSqlErrors.IsUnavailable(ex))
         {

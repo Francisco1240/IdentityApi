@@ -6,7 +6,7 @@ public abstract class PostgreSqlTest(PostgreSqlFixture database) : IAsyncLifetim
     protected PostgreSqlFixture Database => database;
     private protected PostgreSqlApiFactory Api { get; } = database.CreateApi();
 
-    public async ValueTask InitializeAsync()
+    public virtual async ValueTask InitializeAsync()
     {
         await Database.ResetAsync(TestContext.Current.CancellationToken);
         Database.VerifyHost(Api.Services);

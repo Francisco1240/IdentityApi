@@ -1,3 +1,4 @@
+using WebApi.Observability;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.DataProtection.KeyManagement;
@@ -7,7 +8,7 @@ namespace WebApi.Authentication;
 
 internal static class DeploymentSecurity
 {
-    internal static void ConfigureProtection(this WebApplicationBuilder builder, bool maintenance)
+    internal static void ConfigureProtection(this WebApplicationBuilder builder, bool maintenance, DeploymentMetrics deployment)
     {
         var config = builder.Configuration;
         var production = builder.Environment.IsProduction();
@@ -30,6 +31,8 @@ internal static class DeploymentSecurity
             Load(config.GetSection("DataProtection:PreviousCertificate"), decryptOnly: true);
         if (previous?.GetPublicKeyString() == current.GetPublicKeyString())
             throw new InvalidOperationException("Duplicate wrapping key.");
+        deployment.Track("Wrapping", current);
+        if (previous != null) deployment.Track("PreviousWrapping", previous);
         protection.ProtectKeysWithCertificate(current)
             .UnprotectKeysWithAnyCertificate(previous == null ? [current] : [current, previous]);
         foreach (var name in new[] { "Signing", "Encryption", "PreviousSigning", "PreviousEncryption" })
@@ -58,15 +61,22 @@ internal static class DeploymentSecurity
         return cert;
     }
 
-    internal static void CheckDeployment(this WebApplication app)
+    internal static void CheckDeployment(this WebApplication app, DeploymentMetrics deployment)
     {
         var catalog = app.Services.GetRequiredService<CompromisedPasswords>();
-        if (!app.Environment.IsProduction()) return;
-        var published = app.Configuration.GetValue<DateTimeOffset>("PasswordCatalog:PublishedAtUtc");
+        const string publicationKey = "PasswordCatalog:PublishedAtUtc";
+        if (!app.Environment.IsProduction())
+        {
+            deployment.Observe(app.Services, catalog.Count > 0 && DateTimeOffset.TryParse(app.Configuration[publicationKey],
+                System.Globalization.CultureInfo.InvariantCulture, out var date) ? date : null);
+            return;
+        }
+        var published = app.Configuration.GetValue<DateTimeOffset>(publicationKey);
         var now = DateTimeOffset.UtcNow;
         if (catalog.Count < 3000 || published > now || published < now.AddDays(-90))
             throw new InvalidOperationException("A current password catalog is required.");
 
+        deployment.Observe(app.Services, published);
         var keys = app.Services.GetRequiredService<IKeyManager>().GetAllKeys();
         if (keys.Count == 0 && !app.Configuration.GetValue<bool>("DataProtection:InitializeEmptyRing"))
             throw new InvalidOperationException("Missing production key ring.");

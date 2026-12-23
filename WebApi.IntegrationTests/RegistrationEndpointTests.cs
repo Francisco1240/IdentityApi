@@ -99,6 +99,7 @@ public sealed class RegistrationEndpointTests
     {
         await using var factory = new ApiFactory();
         var document = factory.Services.GetRequiredService<ISwaggerProvider>().GetSwagger("v1");
+        Assert.DoesNotContain(document.Paths.Keys, path => path.StartsWith("/api/admin") || path.StartsWith("/api/account"));
         var operation = document.Paths[Route].Operations![HttpMethod.Post];
         Assert.False(string.IsNullOrWhiteSpace(operation.Summary));
         var schema = operation.RequestBody!.Content!["application/json"].Schema!;

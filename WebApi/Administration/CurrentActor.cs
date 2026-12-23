@@ -1,3 +1,4 @@
+using WebApi.Authentication;
 using System.Security.Claims;
 using Application.Abstractions.Identity;
 using OpenIddict.Abstractions;
@@ -18,9 +19,6 @@ internal sealed class CurrentActor(IHttpContextAccessor accessor, TimeProvider c
         var now = clock.GetUtcNow();
         return Principal is { Identity.IsAuthenticated: true } principal && principal.HasScope(scope) &&
             principal.GetExpirationDate() > now &&
-            principal.HasClaim("amr", "mfa") && !string.IsNullOrEmpty(ClientId) &&
-            long.TryParse(principal.FindFirstValue("identity_started"), out var started) &&
-            started <= now.ToUnixTimeSeconds() &&
-            (!requireRecentAuthentication || started > now.AddMinutes(-15).ToUnixTimeSeconds());
+            !string.IsNullOrEmpty(ClientId) && SessionAccess.HasMfa(principal, requireRecentAuthentication, now);
     }
 }

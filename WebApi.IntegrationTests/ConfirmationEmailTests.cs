@@ -64,7 +64,17 @@ public sealed class ConfirmationEmailTests
         using (var host = CreateHost(1025, production, key, value))
         {
             Assert.Same(staticLogger, Log.Logger);
-            await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync(TestContext.Current.CancellationToken));
+            var error = await Assert.ThrowsAsync<OptionsValidationException>(() =>
+                host.StartAsync(TestContext.Current.CancellationToken));
+            var expected = key.Split(':')[0] switch
+            {
+                "Email" => typeof(EmailOptions),
+                "Smtp" => typeof(SmtpOptions),
+                "ConfirmationEmailWorker" => typeof(ConfirmationEmailWorkerOptions),
+                _ => throw new ArgumentOutOfRangeException(nameof(key))
+            };
+            Assert.Equal(expected, error.OptionsType);
+            Assert.Single(error.Failures);
         }
 
         Assert.Same(staticLogger, Log.Logger);

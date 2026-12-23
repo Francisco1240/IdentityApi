@@ -8,36 +8,26 @@ using Persistence.Identity;
 
 namespace WebApi.Authentication;
 
-public sealed class SessionAccess(ApplicationDbContext db, UserManager<ApplicationUser> users,
-    SessionRevocationService revocations)
+public sealed class SessionAccess(ApplicationDbContext db, SessionRevocationService revocations)
 {
     internal const string Recovery = "__Host-IdentityApi.Recovery";
     internal const string Session = SessionRevocationService.SessionClaim, Started = "identity_started", Stamp = "identity_stamp";
 
-    internal async Task<ApplicationUser?> CurrentAsync(ClaimsPrincipal principal)
-    {
-        if (!Guid.TryParse(users.GetUserId(principal), out var id) ||
-            !Guid.TryParse(principal.FindFirstValue(Session), out var sid)) return null;
-        var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == id &&
-            db.Set<UserSession>().Any(s => s.Id == sid && s.UserId == id && s.RevokedAtUtc == null &&
-                s.ExpiresAtUtc > DateTimeOffset.UtcNow));
-        return user != null && AccountEligibility.CanSignIn(user) &&
-            user.SecurityStamp == principal.FindFirstValue(users.Options.ClaimsIdentity.SecurityStampClaimType) ? user : null;
-    }
+    internal Task<ApplicationUser?> CurrentAsync(ClaimsPrincipal principal, bool forLogout = false) =>
+        revocations.CurrentAsync(principal, forLogout);
 
-    internal async Task<ApplicationUser?> LockCurrentAsync(ClaimsPrincipal principal, CancellationToken ct)
-    {
-        if (!Guid.TryParse(users.GetUserId(principal), out var id)) return null;
-        var user = await revocations.LockAsync(id, ct);
-        return await CurrentAsync(principal) is null ? null : user;
-    }
+    internal Task<ApplicationUser?> LockCurrentAsync(ClaimsPrincipal principal, CancellationToken ct, bool forLogout = false) =>
+        revocations.LockCurrentAsync(principal, ct, forLogout);
+
+    internal static bool HasMfa(ClaimsPrincipal principal, bool fresh, DateTimeOffset now) =>
+        principal.HasClaim("amr", "mfa") &&
+        long.TryParse(principal.FindFirstValue(Started), out var start) &&
+        start <= now.ToUnixTimeSeconds() &&
+        (!fresh || start > now.AddMinutes(-15).ToUnixTimeSeconds());
 
     internal async Task<bool> CanAdministerAsync(ApplicationUser user, ClaimsPrincipal principal,
-        bool fresh, CancellationToken token) =>
-        user.TwoFactorEnabled && principal.HasClaim("amr", "mfa") &&
-        long.TryParse(principal.FindFirstValue(Started), out var start) &&
-        start <= DateTimeOffset.UtcNow.ToUnixTimeSeconds() &&
-        (!fresh || start > DateTimeOffset.UtcNow.AddMinutes(-15).ToUnixTimeSeconds()) &&
+        CancellationToken token) =>
+        user.TwoFactorEnabled && HasMfa(principal, true, DateTimeOffset.UtcNow) &&
         await db.UserRoles.AnyAsync(r => r.UserId == user.Id &&
             (r.RoleId == ProtectedRoles.Root || r.RoleId == ProtectedRoles.Admin), token);
 
@@ -47,7 +37,7 @@ public sealed class SessionAccess(ApplicationDbContext db, UserManager<Applicati
     private async Task LogoutAsync(HttpContext context, bool all, CancellationToken ct)
     {
         await using var tx = await db.Database.BeginTransactionAsync(ct);
-        if (await LockCurrentAsync(context.User, ct) is { } user)
+        if (await LockCurrentAsync(context.User, ct, forLogout: true) is { } user)
         {
             if (all)
                 await revocations.LogoutAllAsync(user, ct);

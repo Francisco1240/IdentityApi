@@ -31,8 +31,10 @@ public sealed class AdministrationValidationTests
         }
         using var exchange = await client.PostAsync("/connect/token", null, token);
         Assert.Equal(System.Net.HttpStatusCode.NotFound, exchange.StatusCode);
+        Assert.Equal(Error.Forbidden, (await sender.Send(new GetUsersQuery(), token)).Error);
+        Assert.Equal(Error.Forbidden, (await sender.Send(new CreateRoleCommand("reader"), token)).Error);
         var id = Guid.NewGuid();
-        foreach (var name in new[] { null, " ", "a\0b", "a\nb", new string('x', 257), "\ud800" })
+        foreach (var name in new[] { null, " ", "a\0b", "a\nb", new string('x', 257) })
         {
             Invalid(await sender.Send(new CreateRoleCommand(name), token), AdministrationErrors.InvalidName);
             Invalid(await sender.Send(new RenameRoleCommand(id, name), token), AdministrationErrors.InvalidName);

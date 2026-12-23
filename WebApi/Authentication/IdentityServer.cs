@@ -1,3 +1,5 @@
+using WebApi.Observability;
+using Application.Abstractions.Identity;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.AspNetCore.Identity;
 using OpenIddict.Abstractions;
@@ -8,6 +10,7 @@ using OpenIddict.Server;
 using Persistence;
 using Persistence.Identity;
 using static OpenIddict.Abstractions.OpenIddictConstants;
+using static Application.Administration.AdministrationScopes;
 
 namespace WebApi.Authentication;
 
@@ -24,15 +27,18 @@ internal static class IdentityServer
 
     internal const string Audience = "identity-api";
     internal const string Bearer = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme;
-    internal const string ReadUsers = "identity.users.read", ReadRoles = "identity.roles.read",
-        ManageRoles = "identity.roles.manage", ManageMembers = "identity.memberships.manage";
-    internal const string Suspend = "identity.users.suspend", Unlock = "identity.users.unlock",
-        RevokeSessions = "identity.users.sessions.revoke", AccountRead = "identity.account.read",
+    internal const string AccountRead = "identity.account.read",
         SessionsRead = "identity.sessions.read", SessionsManage = "identity.sessions.manage";
     internal static readonly string[] Administrative = [ReadUsers, ReadRoles, ManageRoles, ManageMembers, Suspend, Unlock, RevokeSessions];
     internal static readonly string[] Personal = [AccountRead, SessionsRead, SessionsManage];
 
-    internal static void AddIdentityServer(this IServiceCollection services, IConfiguration config, bool development)
+    internal static bool IsProtocolScope(string scope) =>
+        scope is Scopes.OpenId or Scopes.Email or Scopes.Profile or Scopes.OfflineAccess;
+
+    internal static bool IsReservedScope(string scope) =>
+        scope.StartsWith("identity.", StringComparison.OrdinalIgnoreCase);
+
+    internal static void AddIdentityServer(this IServiceCollection services, IConfiguration config, bool development, DeploymentMetrics deployment)
     {
         var issuer = new Uri(config["Issuer"] ?? throw new InvalidOperationException("OAuth issuer required."));
         if (!issuer.IsAbsoluteUri || issuer.Scheme != "https" || issuer.PathAndQuery != "/" || issuer.Fragment != "" || issuer.UserInfo != "")
@@ -42,7 +48,8 @@ internal static class IdentityServer
             var value = config.GetValue(key, fallback);
             return value > 0 && value <= max ? value : throw new InvalidOperationException("Invalid OAuth lifetime.");
         }
-        Limit("ReauthenticationMinutes", 5, 5);
+        var minutes = Limit("ReauthenticationMinutes", ReauthenticationOptions.MaximumMinutes, ReauthenticationOptions.MaximumMinutes);
+        services.Configure<ReauthenticationOptions>(o => o.Lifetime = TimeSpan.FromMinutes(minutes));
         foreach (var name in new[] { "Account", "Recovery", "MfaRecovery", "Admin", "Protocol", "Revocation", "Read", "Write" })
             if (config.GetValue("Limits:" + name, 1) < 1)
                 throw new InvalidOperationException("OAuth rate limits must be positive.");
@@ -94,7 +101,10 @@ internal static class IdentityServer
             o.SlidingExpiration = false;
             o.Events.OnValidatePrincipal = async c =>
             {
-                if (await c.HttpContext.RequestServices.GetRequiredService<SessionAccess>().CurrentAsync(c.Principal!) is null)
+                var path = c.Request.Path.Value?.TrimEnd('/');
+                var logout = string.Equals(path, "/account/logout", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(path, "/connect/endsession", StringComparison.OrdinalIgnoreCase);
+                if (await c.HttpContext.RequestServices.GetRequiredService<SessionAccess>().CurrentAsync(c.Principal!, logout) is null)
                     c.RejectPrincipal();
             };
             o.Events.OnSigningIn = async context =>
@@ -173,6 +183,11 @@ internal static class IdentityServer
                     .RequireAuthenticatedUser().RequireAssertion(c => c.User.HasScope(scope)));
         });
 
-        X509Certificate2 Load(string name) => DeploymentSecurity.Load(config.GetSection(name));
+        X509Certificate2 Load(string name)
+        {
+            var certificate = DeploymentSecurity.Load(config.GetSection(name));
+            deployment.Track(name, certificate);
+            return certificate;
+        }
     }
 }
