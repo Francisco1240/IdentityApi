@@ -8,6 +8,8 @@ Keep vulnerability details private. Never post them in issues, discussions, pull
 
 If the button is absent, there is no verified alternative contact listed here. Withhold all details. You may ask the maintainer to enable private reporting in a public issue without identifying the affected component or disclosing any findings.
 
-## Before publication
+## Reporting channel verification for v1.0.0
 
-The maintainer must enable private vulnerability reporting and verify that a signed-in non-maintainer can open the private form for this repository. Confirm that notifications reach a responsible maintainer. This file alone does not activate the channel.
+The GitHub API confirmed that private vulnerability reporting was enabled for this repository during release preparation.
+
+Two operational checks remain pending. Verify that a signed-in non-maintainer can open the private form and that a responsible maintainer receives report notifications.
