@@ -6,7 +6,15 @@ IdentityApi is an ASP.NET Core Identity service backed by PostgreSQL. It handles
 
 **Before public exposure or commercialization**, complete the [release checks](docs/deployment.md#release-checks), including an independent assessment of timing channels. Uniform HTTP responses do not establish timing resistance.
 
+## v1.0.0
+
+First stable baseline for integration. See the [release notes](CHANGELOG.md#v100) and [private reporting procedure](SECURITY.md). The .NET SDK derives product versions from `VersionPrefix` in [Directory.Build.props](Directory.Build.props). The release tag convention is `vMAJOR.MINOR.PATCH`.
+
+**Upgrading from the sample application?** Back up and export any required data before startup. [RemoveSampleDomain](Persistence/Migrations/20261211235118_RemoveSampleDomain.cs) deletes the Person and Country tables and their contents. Review the [upgrade checklist](docs/deployment.md#database-upgrades) first.
+
 ## Start locally
+
+Use Docker Compose for the local PostgreSQL 18, Mailpit and API stack. For a host build, install .NET SDK 10.0.405 as specified by [global.json](global.json). Keep the database password and persistent recipient key out of source control.
 
 1. Follow [local development](docs/development.md) for the SDK, secrets, PostgreSQL and Mailpit. Development startup applies pending migrations automatically. Review the target database before starting.
 2. Check `/health/live` and `/health/ready`. Swagger UI and its JSON document are served only in Development.
@@ -45,4 +53,4 @@ Deploy matching producers and consumers together. Preserve PostgreSQL, Data Prot
 
 ## Licenses
 
-IdentityApi retains the original ApiBase MIT license and copyright notice in LICENSE. Dependencies retain their own licenses, including [Mediator MIT](https://github.com/martinothamar/Mediator/blob/v3.0.2/LICENSE), [Serilog Apache 2.0](https://github.com/serilog/serilog/blob/dev/LICENSE) and [OpenTelemetry Apache 2.0](https://github.com/open-telemetry/opentelemetry-dotnet/blob/main/LICENSE.TXT). Preserve applicable notices when redistributing.
+IdentityApi retains the original ApiBase MIT license and copyright notice in LICENSE. Dependencies retain their own licenses, including [Mediator MIT](https://github.com/martinothamar/Mediator/blob/v3.0.2/LICENSE), [Serilog Apache 2.0](https://github.com/serilog/serilog/blob/main/LICENSE) and [OpenTelemetry Apache 2.0](https://github.com/open-telemetry/opentelemetry-dotnet/blob/main/LICENSE.TXT). Preserve applicable notices when redistributing.

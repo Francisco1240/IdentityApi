@@ -6,7 +6,7 @@ FROM mcr.microsoft.com/dotnet/sdk:10.0.405 AS build
 ARG BUILD_CONFIGURATION=Release
 WORKDIR /src
 
-COPY ["global.json", "./"]
+COPY ["global.json", "Directory.Build.props", "./"]
 COPY ["WebApi/WebApi.csproj", "WebApi/"]
 COPY ["Application/Application.csproj", "Application/"]
 COPY ["Persistence/Persistence.csproj", "Persistence/"]
