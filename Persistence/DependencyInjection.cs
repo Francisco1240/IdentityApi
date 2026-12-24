@@ -1,8 +1,12 @@
-﻿
-using Domain.Repositories;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.EntityFrameworkCore;
+using Persistence.Identity;
+using Persistence.Email;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Application.Abstractions.Email;
+using Application.Abstractions.Identity;
 
 namespace Persistence
 {
@@ -32,16 +36,67 @@ namespace Persistence
                 }
             });
 
-            // Unit of Work
-            services.AddScoped<IUnitOfWork, UnitOfWork>();
+            services.TryAddSingleton(TimeProvider.System);
+            services.AddOpenIddict().AddCore(options =>
+            {
+                options.UseEntityFrameworkCore().UseDbContext<ApplicationDbContext>().ReplaceDefaultEntities<Guid>();
+                options.DisableEntityCaching();
+            });
+            services.AddOptions<ConfirmationEmailPolicyOptions>()
+                .Bind(configuration.GetSection("ConfirmationEmailPolicy"))
+                .Validate(o => o.IsValid(), "Invalid confirmation email policy limits, intervals or retention.")
+                .Validate(o => o.HasValidKey(), "Configure ConfirmationEmailPolicy:RecipientHashKey as Base64 with at least 32 bytes.")
+                .ValidateOnStart();
+            services.AddScoped<RecipientKeyGenerator>();
+            services.AddScoped<SecurityMail>();
+            services.AddScoped<AccountCredentials>();
+            services.AddScoped<IMfaService, MfaService>();
+            services.AddScoped<IAccountSessions, AccountSessions>();
+            services.AddScoped<ConfirmationEmailAttemptLimiter>();
+            services.AddScoped<IConfirmationEmailAdmission, ConfirmationEmailAdmission>();
+            services.AddScoped<ConfirmationEmailCleanup>();
+            services.AddScoped<IRecipientAvailability>(provider => provider.GetRequiredService<ConfirmationEmailAttemptLimiter>());
+            services.AddOptions<RegistrationOptions>().Bind(configuration.GetSection("Registration"))
+                .Validate(o => o.LifetimeDays is >= 1 and <= 365 && o.CleanupIntervalHours is >= 1 and <= 168 &&
+                    o.CleanupBatchSize is >= 1 and <= 1000, "Invalid pending registration settings.")
+                .ValidateOnStart();
+            services.AddScoped<PendingRegistrationCleanup>();
+            services.AddDataProtection();
+            services.AddIdentityCore<ApplicationUser>(options =>
+                {
+                    options.Tokens.PasswordResetTokenProvider = AccountTokenProvider.NameId;
+                    options.Tokens.ChangeEmailTokenProvider = AccountTokenProvider.NameId;
+                    options.Password.RequiredLength = Application.Users.PasswordPolicy.MinimumScalars;
+                    options.Password.RequiredUniqueChars = 0;
+                    options.Password.RequireDigit = false;
+                    options.Password.RequireLowercase = false;
+                    options.Password.RequireUppercase = false;
+                    options.Password.RequireNonAlphanumeric = false;
+                    options.User.RequireUniqueEmail = true;
+                    options.SignIn.RequireConfirmedEmail = true;
+                    // Email validation remains enabled; do not restrict email-based usernames
+                    // to Identity's default ASCII whitelist.
+                    options.User.AllowedUserNameCharacters = string.Empty;
+                })
+                .AddRoles<ApplicationRole>()
+                .AddEntityFrameworkStores<ApplicationDbContext>()
+                .AddDefaultTokenProviders()
+                .AddTokenProvider<SingleUseAuthenticatorProvider>(TokenOptions.DefaultAuthenticatorProvider)
+                .AddTokenProvider<AccountTokenProvider>(AccountTokenProvider.NameId);
 
-            // Register concrete repositories in this assembly by convention using Scrutor.
-            services.Scan(s => s
-                .FromAssemblies(typeof(ApplicationDbContext).Assembly)
-                .AddClasses(c => c.InNamespaces("Persistence.Repositories"), publicOnly: false)
-                .AsImplementedInterfaces()
-                .WithScopedLifetime()
-            );
+            // Replace only password validation, retaining Identity's native password hasher.
+            services.AddSingleton(_ => new CompromisedPasswords(configuration));
+            services.Replace(ServiceDescriptor.Scoped<IPasswordValidator<ApplicationUser>, PasswordPolicyValidator>());
+            services.Replace(ServiceDescriptor.Scoped<IUserStore<ApplicationUser>, ProtectedAuthenticatorStore>());
+            services.AddScoped<IUserRegistrationService, UserRegistrationService>();
+            services.AddScoped<IUserAdministration, UserAdministration>();
+            services.AddScoped<AdministrationGuard>();
+            services.AddScoped<SessionRevocationService>();
+            services.AddScoped<IRoleAdministration, RoleAdministration>();
+            services.AddScoped<IAccountActivationService, AccountActivationService>();
+            services.AddScoped<IConfirmationEmailDelivery, ConfirmationEmailDelivery>();
+            services.AddScoped<ConfirmationEmailJobProcessor>();
+            services.AddScoped<IConfirmationEmailScheduler, ConfirmationEmailScheduler>();
 
             return services;
         }

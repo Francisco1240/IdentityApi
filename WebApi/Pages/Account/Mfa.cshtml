@@ -1,0 +1,46 @@
+@page "/account/mfa"
+@model WebApi.Pages.Account.MfaModel
+<!doctype html>
+<html lang="en"><head><title>Authenticator</title></head><body>
+<h1>Authenticator</h1>
+@if (Model.Failed) { <p role="alert">Verification failed.</p> }
+@if (Model.Codes != null)
+{
+    <p>Save these single-use codes securely. They will not be shown again.</p>
+    @foreach (var item in Model.Codes) { <p><code>@item</code></p> }
+}
+else if (Model.Enabled && Model.Operation == "mfa")
+{
+    <p>Two-factor authentication is enabled. Remaining recovery codes: @Model.Remaining</p>
+    @if (Model.Remaining == 0) { <p>Generate recovery codes and store them separately before signing out.</p> }
+    <a href="/account/mfa/replace">Replace authenticator</a>
+    <a href="/account/mfa/recovery-codes">Generate recovery codes</a>
+    <a href="/account/mfa/disable">Disable authenticator</a>
+}
+else
+{
+    <form method="post">
+    @Html.AntiForgeryToken()
+    @if (Model.Key is null && !Model.AwaitingCode)
+    {
+        @if (Model.Operation == "recover")
+        {
+            <label>Email <input type="email" name="email" autocomplete="username" required></label>
+            <p>Use a saved single-use recovery code. Email alone cannot replace an authenticator.</p>
+            <label>Recovery code <input name="backup" autocomplete="off" required></label>
+        }
+        <label>Confirm your password <input type="password" name="password" autocomplete="current-password" required></label>
+        @if (Model.Enabled) { <label>Current authenticator code <input name="code" autocomplete="one-time-code" required></label> }
+    }
+    else
+    {
+        @if (Model.Key != null)
+        {
+            <p>Enter this setup key in your authenticator app: <code>@Model.Key</code></p>
+        }
+        <label>New authenticator code <input name="code" autocomplete="one-time-code" required></label>
+        @if (Model.Proof != null) { <input type="hidden" name="proof" value="@Model.Proof"> }
+    }
+    <button>Continue (@Model.Operation)</button></form>
+}
+<a href="/account">Account</a> <a href="/account/login">Sign in</a></body></html>

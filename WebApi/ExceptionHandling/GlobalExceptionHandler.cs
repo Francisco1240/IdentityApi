@@ -1,10 +1,14 @@
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
+using WebApi.Observability;
 
 namespace WebApi.ExceptionHandling
 {
     public sealed class GlobalExceptionHandler : IExceptionHandler
     {
+        internal const string ServerErrorTitle = "Internal Server Error";
+        internal const string ServerErrorDetail = "An unexpected error occurred.";
+
         private readonly ILogger<GlobalExceptionHandler> _logger;
         private readonly IProblemDetailsService _problemDetailsService;
 
@@ -21,17 +25,18 @@ namespace WebApi.ExceptionHandling
             Exception exception,
             CancellationToken cancellationToken)
         {
-            _logger.LogError(exception,
-                "An unexpected error occurred. RequestId: {RequestId}",
-                httpContext.TraceIdentifier);
+            // Override the raw RequestPath inherited from the ASP.NET Core logging scope.
+            _logger.LogError(
+                "Unhandled {ExceptionType} on {RequestPath} for request {RequestId}.",
+                exception.GetType().Name, LoggingConfiguration.GetRouteTemplate(httpContext), httpContext.TraceIdentifier);
 
             httpContext.Response.StatusCode = StatusCodes.Status500InternalServerError;
 
             var problemDetails = new ProblemDetails
             {
-                Title = "Internal Server Error",
+                Title = ServerErrorTitle,
                 Status = StatusCodes.Status500InternalServerError,
-                Detail = "An unexpected error occurred."
+                Detail = ServerErrorDetail
             };
             problemDetails.Extensions["traceId"] = httpContext.TraceIdentifier;
 

@@ -1,6 +1,7 @@
 ﻿using Domain.Shared;
 using Mediator;
 using Microsoft.AspNetCore.Mvc;
+using WebApi.ExceptionHandling;
 
 namespace WebApi.Abstractions
 {
@@ -18,36 +19,30 @@ namespace WebApi.Abstractions
                 throw new InvalidOperationException();
             }
 
-            var (status, title) = result.Error.Type switch
+            // Only known client errors may expose their code, message and validation details.
+            return result.Error.Type switch
             {
-                ErrorType.Validation => (StatusCodes.Status400BadRequest, "Validation Error"),
-                ErrorType.NotFound => (StatusCodes.Status404NotFound, "Not Found"),
-                ErrorType.Conflict => (StatusCodes.Status409Conflict, "Conflict"),
-                ErrorType.Unauthorized => (StatusCodes.Status401Unauthorized, "Unauthorized"),
-                ErrorType.Forbidden => (StatusCodes.Status403Forbidden, "Forbidden"),
-                _ => (StatusCodes.Status400BadRequest, "Bad Request")
+                ErrorType.Validation => ClientError(StatusCodes.Status400BadRequest, "Validation Error"),
+                ErrorType.NotFound => ClientError(StatusCodes.Status404NotFound, "Not Found"),
+                ErrorType.Conflict => ClientError(StatusCodes.Status409Conflict, "Conflict"),
+                ErrorType.Unauthorized => ClientError(StatusCodes.Status401Unauthorized, "Unauthorized"),
+                ErrorType.Forbidden => ClientError(StatusCodes.Status403Forbidden, "Forbidden"),
+                _ => Problem(
+                    statusCode: StatusCodes.Status500InternalServerError,
+                    title: GlobalExceptionHandler.ServerErrorTitle,
+                    detail: GlobalExceptionHandler.ServerErrorDetail)
             };
 
-            var errors = result is IValidationResult validationResult
-                ? validationResult.Errors
-                : null;
-
-            return StatusCode(status, CreateProblemDetails(title, status, result.Error, errors));
+            IActionResult ClientError(int status, string title)
+            {
+                var errors = (result as IValidationResult)?.Errors;
+                return Problem(
+                    statusCode: status,
+                    title: title,
+                    type: result.Error.Code,
+                    detail: result.Error.Message,
+                    extensions: new Dictionary<string, object?> { ["errors"] = errors });
+            }
         }
-
-        private static ProblemDetails CreateProblemDetails(
-            string title,
-            int status,
-            Error error,
-            Error[]? errors = null) =>
-            new()
-            {
-                Title = title,
-                Type = error.Code,
-                Detail = error.Message,
-                Status = status,
-                Extensions = { { nameof(errors), errors } }
-            };
     }
-
 }
