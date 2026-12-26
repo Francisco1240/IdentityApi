@@ -49,6 +49,10 @@ WebApi.IntegrationTests -> WebApi
 
 Domain owns results and errors. Application defines use cases, DTOs and service contracts. Persistence implements Identity, OpenIddict stores, transaction boundaries and the outbox. WebApi owns HTTP, OAuth protocol handling, Razor forms, SMTP transport and background workers. There are no seeded accounts.
 
+Find administrative requests under [Users, Roles and Memberships](Application/Administration). [Identity](Persistence/Identity) groups registration, administration, credentials, MFA and sessions. [Email](Persistence/Email) separates scheduling, processing, jobs and attempts. WebApi keeps [OpenAPI descriptions](WebApi/OpenApi) and [rate limits](WebApi/RateLimiting) alongside the HTTP host.
+
+[Integration tests](WebApi.IntegrationTests) group cases by feature, with database-backed suites under [PostgreSql](WebApi.IntegrationTests/PostgreSql). Public types, mapped entities and test cases retain their v1.0.0 namespaces even where folder names differ.
+
 Deploy matching producers and consumers together. Preserve PostgreSQL, Data Protection keys, certificates and shared secrets as a coordinated recovery set. SMTP acceptance cannot establish exactly-once delivery.
 
 ## Licenses

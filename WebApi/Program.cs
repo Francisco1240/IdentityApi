@@ -14,6 +14,7 @@ using WebApi.Email;
 using WebApi.ExceptionHandling;
 using WebApi.Forwarding;
 using WebApi.Observability;
+using WebApi.OpenApi;
 using WebApi.RateLimiting;
 using WebApi.Authentication;
 
